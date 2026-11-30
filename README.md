@@ -23,6 +23,8 @@ Built to turn a low-resolution `32×32` pocket imager into a fast, calm, radiome
 
 ## Hardware Reverse Engineering
 
+> **Tested Hardware:** [RT-Thermal / Q3 ESP32-S3 Thermal Camera (Taobao listing)](https://item.taobao.com/item.htm?id=895210694746)
+
 The RT-Thermal / Q3 ships with no public schematics, SDK, or pinout. Starting from a full 4 MB SPI flash dump (`backups/stock_flash_4mb.bin`, gitignored locally), we extracted the partition table, disassembled the stock ESP-IDF binary (`IR_CAM`), verified live register behavior, and documented the complete hardware interface in **[`HARDWARE.md`](HARDWARE.md)**.
 
 ### Verified Hardware Architecture
