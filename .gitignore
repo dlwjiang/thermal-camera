@@ -1,0 +1,21 @@
+# ESP-IDF build artifacts and generated local config (keep sdkconfig.defaults)
+firmware/build/
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/managed_components/
+
+# Factory flash backups — NEVER commit!
+# backups/stock_flash_4mb.bin contains proprietary stock firmware AND your unit's
+# unique factory blackbody NVS calibration (namespace "KT": calia, calib).
+backups/*.bin
+
+# Temporary OTA sector images & Python cache
+otadata_ota1_sector.bin
+__pycache__/
+*.py[cod]
+.venv/
+
+# macOS / editor clutter
+.DS_Store
+.vscode/
+.idea/
