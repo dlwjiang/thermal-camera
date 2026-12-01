@@ -47,7 +47,7 @@
 <line x1="708" y1="156" x2="708" y2="252" stroke="#60A5FA" stroke-width="1" stroke-dasharray="3 3"/>
 <text x="758.0" y="186" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="13.5" font-weight="700" fill="#DBEAFE">app1</text>
 <text x="758.0" y="207" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="11" fill="#94A3B8">1280 KB</text>
-<text x="758.0" y="230" text-anchor="middle" font-family="SF Pro Text, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11" fill="#DBEAFE" fill-opacity="0.9">Custom · 356 KB</text>
+<text x="758.0" y="230" text-anchor="middle" font-family="SF Pro Text, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11" fill="#DBEAFE" fill-opacity="0.9">Custom · 352 KB</text>
 <rect x="640.0" y="102" width="236.0" height="20" rx="5" fill="#082F49" stroke="#60A5FA" stroke-width="1"/>
 <text x="758.0" y="116" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="9.5" font-weight="700" fill="#DBEAFE">WRITE 0x150000</text>
 <text x="946.0" y="136" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.5" fill="#7D8BA1">0x290000</text>
@@ -70,10 +70,10 @@
 <circle cx="410" cy="314" r="4.5" fill="#10B981"/>
 <text x="422" y="318" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13" font-weight="700" fill="#F1F5F9">Untouched Stock FW (app0 · 0x010000)</text>
 <text x="408" y="342" font-family="SF Pro Text, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.5" fill="#94A3B8">Original RT-Thermal IR_CAM stays 100% intact in ota_0.</text>
-<text x="408" y="360" font-family="SF Pro Text, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.5" fill="#94A3B8">Revert anytime in 2 taps: Settings → BOOT STOCK FW.</text>
+<text x="408" y="360" font-family="SF Pro Text, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.5" fill="#94A3B8">Revert anytime via otadata sector flip or flash_app1.py.</text>
 <rect x="744" y="290" width="336" height="94" rx="10" fill="#121723" stroke="#222B3B" stroke-width="1.2"/>
 <circle cx="762" cy="314" r="4.5" fill="#38BDF8"/>
 <text x="774" y="318" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13" font-weight="700" fill="#F1F5F9">Safe Dual-Boot Flash (flash_app1.py)</text>
-<text x="760" y="342" font-family="SF Pro Text, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.5" fill="#94A3B8">Writes ONLY custom binary (356 KB) to 0x150000</text>
+<text x="760" y="342" font-family="SF Pro Text, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.5" fill="#94A3B8">Writes ONLY custom binary (352 KB) to 0x150000</text>
 <text x="760" y="360" font-family="SF Pro Text, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.5" fill="#94A3B8">and flips otadata sector 1 (0x00F000, seq=4).</text>
 </svg>

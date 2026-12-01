@@ -11,14 +11,6 @@
 #define SIDEBAR_X0     BOARD_VIEWPORT_SIZE
 #define SIDEBAR_W      (BOARD_LCD_WIDTH - SIDEBAR_X0)
 
-// Overlay card geometry (centered on 280x240 landscape, hairline border, no colored left-border stripes)
-#define MENU_X0        42
-#define MENU_X1        238
-#define MENU_Y0        45
-#define MENU_Y1        195
-#define MENU_ROW_Y0    73
-#define MENU_ROW_H     38
-
 // Compact 5x7 uppercase + digits + punctuation bitmap font (column-major, 5 bytes per char)
 // Covers ASCII 32 (' ') through 95 ('_')
 static const uint8_t s_font5x7[][5] = {
@@ -255,21 +247,6 @@ static void draw_top_centered_chip(const strip_ctx_t *ctx, const char *txt,
     draw_chip(ctx, tx, VIEWPORT_Y0 + 6, txt, bg, border, fg);
 }
 
-hud_menu_hit_t hud_menu_hit_test(int16_t x, int16_t y)
-{
-    if (x < MENU_X0 || x > MENU_X1 || y < MENU_Y0 || y > MENU_Y1) {
-        return HUD_MENU_HIT_OUTSIDE;
-    }
-    if (y < MENU_ROW_Y0) {
-        return HUD_MENU_HIT_OUTSIDE;
-    }
-    int row = (y - MENU_ROW_Y0) / MENU_ROW_H;
-    if (row >= 0 && row <= 2) {
-        return (hud_menu_hit_t)row;
-    }
-    return HUD_MENU_HIT_OUTSIDE;
-}
-
 void hud_render_strip(const thermal_dsp_out_t *dsp,
                       const hud_state_t *hud,
                       uint16_t *strip_buf,
@@ -284,6 +261,7 @@ void hud_render_strip(const thermal_dsp_out_t *dsp,
 
     const bool night = (dsp->view == THERMAL_VIEW_NIGHT);
     const bool draft = (dsp->view == THERMAL_VIEW_DRAFT);
+    const bool spot  = (dsp->view == THERMAL_VIEW_SPOT);
 
     // Night-vision adaptive UI palette (pure black + muted red in Night mode!)
     const uint16_t c_bar_bg   = night ? rgb565_be(0, 0, 0)       : rgb565_be(9, 11, 15);
@@ -292,6 +270,7 @@ void hud_render_strip(const thermal_dsp_out_t *dsp,
     const uint16_t c_muted    = night ? rgb565_be(110, 20, 12)   : rgb565_be(128, 138, 154);
     const uint16_t c_accent   = night ? rgb565_be(235, 62, 16)
                               : draft ? rgb565_be(34, 211, 238)
+                              : spot  ? rgb565_be(255, 136, 32)
                                       : rgb565_be(248, 178, 56);
     const uint16_t c_shadow   = rgb565_be(0, 0, 0);
     const uint16_t c_chip_bg  = night ? rgb565_be(14, 2, 2)      : rgb565_be(12, 15, 20);
@@ -311,7 +290,7 @@ void hud_render_strip(const thermal_dsp_out_t *dsp,
         // Fixed center crosshair — steady aim at window seams / cold leaks (no jumping)
         draw_crosshair(&ctx, cx, cy, 7, 2, rgb565_be(0, 240, 255), c_shadow);
 
-        // Top-centered chip: center temp + signed delta vs room median
+        // Top-centered chip: center temp + signed delta vs room/ROI reference
         float dt = to_disp_delta(dsp->center_c - dsp->tref_c, hud->use_fahrenheit);
         snprintf(tbuf, sizeof(tbuf), "%.1f%c  DT %+.1f",
                  to_disp_temp(dsp->center_c, hud->use_fahrenheit), u_ch, dt);
@@ -340,6 +319,13 @@ void hud_render_strip(const thermal_dsp_out_t *dsp,
             if (lx + bw > VIEWPORT_SIZE - 6) lx = VIEWPORT_SIZE - 6 - bw;
             draw_text_shadow(&ctx, lx, ly, tbuf, rgb565_be(235, 62, 16), c_shadow, 1);
         }
+    } else if (dsp->view == THERMAL_VIEW_SPOT) {
+        // SPOTTER view: crisp neutral crosshair + center & scene MAX readout
+        draw_crosshair(&ctx, cx, cy, 7, 2, rgb565_be(236, 240, 246), c_shadow);
+        snprintf(tbuf, sizeof(tbuf), "%.1f%c  HI %.1f",
+                 to_disp_temp(dsp->center_c, hud->use_fahrenheit), u_ch,
+                 to_disp_temp(dsp->raw_max_c, hud->use_fahrenheit));
+        draw_top_centered_chip(&ctx, tbuf, c_chip_bg, c_accent, c_text);
     } else {
         // INSPECT view: fixed center crosshair + steady center & scene MAX readout
         draw_crosshair(&ctx, cx, cy, 7, 2, rgb565_be(255, 232, 120), c_shadow);
@@ -349,8 +335,15 @@ void hud_render_strip(const thermal_dsp_out_t *dsp,
         draw_top_centered_chip(&ctx, tbuf, c_chip_bg, c_chip_bd, c_text);
     }
 
-    // Transient toast (brightness drag, NUC progress, lock, freeze)
-    if (hud->toast_text && hud->toast_text[0] && !hud->menu_open) {
+    // Subtle Tap-to-Expose ROI lock reticle (camera AE-lock style corner brackets)
+    if (dsp->expose_locked) {
+        int ex = native_to_screen_x(dsp->expose_x);
+        int ey = native_to_screen_y(dsp->expose_y);
+        draw_target_brackets(&ctx, ex, ey, 11, c_accent);
+    }
+
+    // Transient toast (brightness drag, mode switch, Tap-to-Expose, range lock, unit, freeze)
+    if (hud->toast_text && hud->toast_text[0]) {
         int tw = text_width(hud->toast_text, 1);
         int w = (tw + 16 > 92) ? (tw + 16) : 92;
         int h = (hud->toast_bar_pct >= 0) ? 22 : 16;
@@ -384,7 +377,8 @@ void hud_render_strip(const thermal_dsp_out_t *dsp,
 
     // Top telemetry block (y = 26..78)
     if (ctx.y0 < 80 && ctx.y1 > 24) {
-        const char *mode_tag = (dsp->view == THERMAL_VIEW_DRAFT) ? "DRFT"
+        const char *mode_tag = (dsp->view == THERMAL_VIEW_SPOT)  ? "SPOT"
+                             : (dsp->view == THERMAL_VIEW_DRAFT) ? "DRFT"
                              : (dsp->view == THERMAL_VIEW_NIGHT) ? "NGHT"
                                                                  : "INSP";
         // Subtle 4x4 mode accent dot + 4-char uppercase tag (x = 243..272, y = 26..33)
@@ -421,22 +415,18 @@ void hud_render_strip(const thermal_dsp_out_t *dsp,
         int fw = text_width(fbuf, 1);
         draw_text(&ctx, sb_safe_x0 + (sb_safe_w - fw) / 2, 57, fbuf, c_muted, 1);
 
-        // Active status badge (FRZ / LCK / SEN / NUC)
+        // Active status badge (FRZ / EXP / LCK)
         const char *badge = NULL;
-        uint16_t badge_col = c_accent;
         if (hud->frozen) {
             badge = "FRZ";
+        } else if (dsp->expose_locked) {
+            badge = "EXP";
         } else if (dsp->range_locked) {
             badge = "LCK";
-        } else if (dsp->mog_calibrated) {
-            badge = "SEN";
-        } else if (dsp->nuc_active) {
-            badge = "NUC";
-            badge_col = c_muted;
         }
         if (badge) {
             int gw_b = text_width(badge, 1);
-            draw_text(&ctx, sb_safe_x0 + (sb_safe_w - gw_b) / 2, 67, badge, badge_col, 1);
+            draw_text(&ctx, sb_safe_x0 + (sb_safe_w - gw_b) / 2, 67, badge, c_accent, 1);
         }
 
         // Hairline horizontal separator above scale bar
@@ -459,7 +449,7 @@ void hud_render_strip(const thermal_dsp_out_t *dsp,
         const int gh  = 104;
 
         draw_rect_outline(&ctx, gx0 - 1, gy0 - 1, gw + 2, gh + 2,
-                          dsp->range_locked ? c_accent : c_hairline);
+                          (dsp->range_locked || dsp->expose_locked) ? c_accent : c_hairline);
 
         int y_lo = (gy0 > ctx.y0) ? gy0 : ctx.y0;
         int y_hi = (gy0 + gh < ctx.y1) ? (gy0 + gh) : ctx.y1;
@@ -489,44 +479,6 @@ void hud_render_strip(const thermal_dsp_out_t *dsp,
 
         int min_w = text_width(min_s, 1);
         draw_text(&ctx, sb_safe_x0 + (sb_safe_w - min_w) / 2, 203, min_s, c_text, 1);
-    }
-
-    // -----------------------------------------------------------------------
-    // 4. LONG-PRESS MINIMAL MENU OVERLAY (clean hairline rows, zero bloat)
-    // -----------------------------------------------------------------------
-    if (hud->menu_open && ctx.y1 > MENU_Y0 && ctx.y0 < MENU_Y1) {
-        const uint16_t m_bg  = night ? rgb565_be(8, 1, 1)   : rgb565_be(14, 17, 23);
-        const uint16_t m_bd  = night ? rgb565_be(90, 14, 10): rgb565_be(62, 74, 92);
-        const uint16_t m_div = night ? rgb565_be(42, 6, 4)  : rgb565_be(34, 40, 52);
-
-        fill_rect(&ctx, MENU_X0, MENU_Y0, MENU_X1 - MENU_X0, MENU_Y1 - MENU_Y0, m_bg);
-        draw_rect_outline(&ctx, MENU_X0, MENU_Y0, MENU_X1 - MENU_X0, MENU_Y1 - MENU_Y0, m_bd);
-
-        draw_text(&ctx, MENU_X0 + 12, MENU_Y0 + 10, "SETTINGS", c_muted, 1);
-        draw_text(&ctx, MENU_X1 - 36, MENU_Y0 + 10, "TAP", c_muted, 1);
-        fill_rect(&ctx, MENU_X0 + 1, MENU_ROW_Y0 - 2, (MENU_X1 - MENU_X0) - 2, 1, m_div);
-
-        const char *labels[3] = {
-            "TEMP UNIT",
-            "FLAT-FIELD NUC",
-            "BOOT STOCK FW",
-        };
-        const char *vals[3] = {
-            hud->use_fahrenheit ? "DEG F" : "DEG C",
-            dsp->nuc_active ? "CLEAR" : "CAPTURE",
-            hud->stock_confirm ? "CONFIRM?" : "REBOOT",
-        };
-
-        for (int i = 0; i < 3; i++) {
-            int ry = MENU_ROW_Y0 + i * MENU_ROW_H;
-            if (i > 0) {
-                fill_rect(&ctx, MENU_X0 + 10, ry, (MENU_X1 - MENU_X0) - 20, 1, m_div);
-            }
-            draw_text(&ctx, MENU_X0 + 12, ry + 15, labels[i], c_text, 1);
-            int vw = text_width(vals[i], 1);
-            uint16_t val_col = (i == 2) ? (hud->stock_confirm ? c_accent : c_muted) : c_accent;
-            draw_text(&ctx, MENU_X1 - 12 - vw, ry + 15, vals[i], val_col, 1);
-        }
     }
 }
 

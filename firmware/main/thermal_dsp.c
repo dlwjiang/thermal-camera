@@ -5,14 +5,12 @@
 #include <math.h>
 #include <string.h>
 
-#define VIEWPORT_Y0       0
-#define VIEWPORT_SIZE     BOARD_VIEWPORT_SIZE
-#define NUC_FRAME_COUNT   8
-#define MOG_K             3
+#define VIEWPORT_Y0    0
+#define VIEWPORT_SIZE  BOARD_VIEWPORT_SIZE
 
-// View-specific DSP & Salient Contrast preset
+// View-specific handheld DSP & Salient Contrast preset
 typedef struct {
-    float alpha_steady;          // Temporal IIR weight when stationary
+    float alpha_steady;          // Temporal IIR weight when steady
     float alpha_fast;            // Temporal IIR weight on fast motion
     float gate_sigma;            // Motion gate threshold (in local noise sigmas)
     float bilateral_sigma_c;     // Edge-preserving 3x3 Padé bilateral range sigma (deg C)
@@ -24,15 +22,16 @@ typedef struct {
     float max_gain_per_c;        // Max normalized base contrast per 1 deg C (kills empty-wall static)
     float floor_resting;         // Resting floor factor when uniform wall shrinks total PHE span
     float min_span_c;            // Minimum temperature window (deg C)
-    bool  auto_spotlight;        // True: apply monotonic salience spotlight in THERMAL_SALIENCE_AUTO
+    bool  spot_color_pop;        // True: grayscale terrain [0..0.68] + vivid warm-only color pop [0.73..0.99]
+    bool  night_spotlight;       // True: monotonic non-clipping spotlight in zero-blue Night palette
     bool  enable_beacon;         // True: run hysteresis-stabilized warm-target HUD beacon
 } view_preset_t;
 
 static const view_preset_t s_presets[THERMAL_VIEW_COUNT] = {
     [THERMAL_VIEW_INSPECT] = {
-        .alpha_steady          = 0.16f,  // Calm steady-state (~0.06 C effective NETD), instant motion unlock
-        .alpha_fast            = 0.80f,
-        .gate_sigma            = 2.4f,
+        .alpha_steady          = 0.18f,  // Calm steady-state (~0.06 C effective NETD), instant motion unlock
+        .alpha_fast            = 0.82f,
+        .gate_sigma            = 2.3f,
         .bilateral_sigma_c     = 0.85f,  // Separates smooth thermal base from crisp fine detail
         .detail_gain_per_c     = 0.14f,  // Sharpens PCB traces, studs, veins & silhouettes
         .detail_deadzone_sigma = 1.35f,  // Keeps uniform flat walls free of high-freq speckle
@@ -40,14 +39,32 @@ static const view_preset_t s_presets[THERMAL_VIEW_COUNT] = {
         .phe_low_idx           = 10,     // p01 low clip; hot top-end stays 100% unclipped!
         .plateau_count         = 18,     // ~1.75% of 1024 px
         .max_gain_per_c        = 0.35f,  // ~89 palette levels / deg C ceiling
-        .floor_resting         = 0.28f,  // Calm dark-plum resting tone on uniform indoor walls
+        .floor_resting         = 0.24f,  // Calm dark-plum resting tone on uniform indoor walls
         .min_span_c            = 3.0f,
-        .auto_spotlight        = false,  // Keep Inspect strictly monotonic/quantitative by default
+        .spot_color_pop        = false,
+        .night_spotlight       = false,
+        .enable_beacon         = false,
+    },
+    [THERMAL_VIEW_SPOT] = {
+        .alpha_steady          = 0.24f,  // Snappy handheld scanning with calm grayscale terrain
+        .alpha_fast            = 0.86f,
+        .gate_sigma            = 2.1f,
+        .bilateral_sigma_c     = 0.85f,
+        .detail_gain_per_c     = 0.14f,
+        .detail_deadzone_sigma = 1.35f,
+        .use_phe               = true,
+        .phe_low_idx           = 10,
+        .plateau_count         = 18,
+        .max_gain_per_c        = 0.35f,
+        .floor_resting         = 0.24f,  // Calm neutral dark-gray wall when scene is uniform
+        .min_span_c            = 3.0f,
+        .spot_color_pop        = true,   // Monochrome terrain + vivid orange-gold ONLY on warm salient targets
+        .night_spotlight       = false,
         .enable_beacon         = false,
     },
     [THERMAL_VIEW_DRAFT] = {
-        .alpha_steady          = 0.10f,  // Deep steady averaging (~0.04 C effective NETD)
-        .alpha_fast            = 0.65f,
+        .alpha_steady          = 0.12f,  // Deep steady averaging (~0.04 C effective NETD)
+        .alpha_fast            = 0.68f,
         .gate_sigma            = 2.2f,
         .bilateral_sigma_c     = 0.45f,
         .detail_gain_per_c     = 0.08f,  // Crisp cold air-leak seams without wall grain
@@ -58,7 +75,8 @@ static const view_preset_t s_presets[THERMAL_VIEW_COUNT] = {
         .max_gain_per_c        = 0.55f,
         .floor_resting         = 0.50f,
         .min_span_c            = 1.8f,
-        .auto_spotlight        = false,
+        .spot_color_pop        = false,
+        .night_spotlight       = false,
         .enable_beacon         = false,
     },
     [THERMAL_VIEW_NIGHT] = {
@@ -74,32 +92,18 @@ static const view_preset_t s_presets[THERMAL_VIEW_COUNT] = {
         .max_gain_per_c        = 0.35f,
         .floor_resting         = 0.12f,  // Empty uniform night scenes rest inside #000000 black plateau
         .min_span_c            = 3.0f,
-        .auto_spotlight        = true,   // Full salient target spotlight (handheld DoG + auto-still MoG)
+        .spot_color_pop        = false,
+        .night_spotlight       = true,   // Handheld 3-scale hollow-ring spotlight
         .enable_beacon         = true,
     },
 };
 
-// MoG & Salience constants
-#define PHE_LUT_ALPHA          0.18f
-#define MOG_WARMUP_FRAMES      30U
-#define MOG_ALPHA_WARMUP       0.08f
-#define MOG_ALPHA_BG_CRUISE    0.0020f
-#define MOG_ALPHA_FG_CRUISE    0.0004f
-#define MOG_BG_WEIGHT_THRESH   0.20f
-#define MOG_Z_MATCH            2.5f
-#define MOG_Z_ONSET            2.5f
-#define MOG_Z_FULL             6.5f
-#define MOG_MIN_VAR_C2         0.04f
-#define MOG_MAX_VAR_C2         9.0f
-#define WARM_POLARITY_SCALE    1.0f
-#define COLD_POLARITY_SCALE    0.35f
-#define BG_SUPPRESS_GAMMA      0.35f
-#define SALIENCY_LIFT_GAIN     0.65f
+#define PHE_LUT_ALPHA       0.18f
+#define BG_SUPPRESS_GAMMA   0.35f
+#define SALIENCY_LIFT_GAIN  0.65f
 
 // Static internal-SRAM working buffers (zero heap churn, zero stack pressure)
 static float s_iir_c[HTPA_PIXELS];
-static float s_nuc_off[HTPA_PIXELS];
-static float s_nuc_accum[HTPA_PIXELS];
 static float s_corner_noise_w[HTPA_PIXELS]; // cos^4 optical noise compensation weight
 static float s_corr_buf[HTPA_PIXELS];
 static float s_base_c[HTPA_PIXELS];
@@ -109,14 +113,6 @@ static float s_local_snr[HTPA_PIXELS];
 static float s_sat[(HTPA_HEIGHT + 1) * (HTPA_WIDTH + 1)]; // 33x33 integral image (4.3 KB)
 static int32_t s_q8_grid[HTPA_PIXELS];
 
-// Per-pixel K=3 Online EM Mixture-of-Gaussians background model (36 KB internal SRAM)
-static float s_mog_w[MOG_K][HTPA_PIXELS];
-static float s_mog_mu[MOG_K][HTPA_PIXELS];
-static float s_mog_var[MOG_K][HTPA_PIXELS];
-static uint32_t s_mog_frame_cnt = 0;
-static uint32_t s_still_frames  = 0;
-static float    s_quiet_frac    = 1.0f;
-
 // PHE & Salience state
 static uint16_t s_phe_hist[THERMAL_PHE_BINS];
 static float    s_phe_edge_cdf[THERMAL_PHE_KNOTS];
@@ -125,38 +121,32 @@ static bool     s_phe_primed = false;
 static bool     s_salience_primed = false;
 static float    s_scene_salience = 0.0f;
 
-// Temporal IIR & mode flags
+// Temporal IIR state
 static float s_sigma_est = 0.18f;
 static bool  s_iir_primed = false;
 static bool  s_iir_enabled = true;
-static thermal_salience_mode_t s_salience_mode = THERMAL_SALIENCE_AUTO;
 
-// AGC window state
+// AGC window & Tap-to-Expose state
 static thermal_view_t s_view = THERMAL_VIEW_INSPECT;
-static bool  s_range_locked = false;
-static float s_agc_min = 20.0f;
-static float s_agc_max = 32.0f;
-static bool  s_agc_primed = false;
+static bool    s_range_locked = false;
+static bool    s_expose_locked = false;
+static uint8_t s_expose_x = 16, s_expose_y = 16;
+static float   s_agc_min = 20.0f;
+static float   s_agc_max = 32.0f;
+static bool    s_agc_primed = false;
 
 // Beacon hysteresis state
 static bool    s_prev_beacon = false;
 static uint8_t s_prev_bx = 16, s_prev_by = 16;
 
-// Interactive markers
-static bool    s_has_spot = false;
-static uint8_t s_spot_x = 16, s_spot_y = 16;
+// Draft reference temperature
 static bool    s_has_tref = false;
 static uint8_t s_tref_x = 16, s_tref_y = 16;
 static float   s_tref_c = 22.0f;
 
-// Manual flat-field NUC state
-static bool    s_nuc_active = false;
-static bool    s_nuc_capturing = false;
-static uint8_t s_nuc_count = 0;
-static float   s_nuc_rms_c = 0.0f;
-
 // 256-entry RGB565BE palettes
 static uint16_t s_pal_inspect[256];
+static uint16_t s_pal_spot[256];
 static uint16_t s_pal_draft[256];
 static uint16_t s_pal_night[256];
 
@@ -213,18 +203,13 @@ static void build_palette(uint16_t out[256], const pal_stop_t *stops, int n_stop
     }
 }
 
-void thermal_dsp_reset_scene_calibration(void)
+static void reset_tone_state(void)
 {
-    s_mog_frame_cnt   = 0;
-    s_still_frames    = 0;
     s_phe_primed      = false;
     s_agc_primed      = false;
     s_salience_primed = false;
     s_scene_salience  = 0.0f;
     s_prev_beacon     = false;
-    memset(s_mog_w, 0, sizeof(s_mog_w));
-    memset(s_mog_mu, 0, sizeof(s_mog_mu));
-    memset(s_mog_var, 0, sizeof(s_mog_var));
     memset(s_phe_smooth_cdf, 0, sizeof(s_phe_smooth_cdf));
 }
 
@@ -244,7 +229,21 @@ void thermal_dsp_init(void)
     };
     build_palette(s_pal_inspect, stops_inspect, 9);
 
-    // 2. Draft palette: Vivid Cyan-Blue cold leaks -> Calm Slate Neutral -> Warm Amber
+    // 2. Spotter palette: Strictly monotonic luminance — crisp monochrome slate terrain [0..0.69]
+    //    transitioning cleanly into vivid orange-gold-cream ONLY on warm salient targets [0.73..1.00].
+    static const pal_stop_t stops_spot[] = {
+        { 0.00f,  10,  13,  19 }, // Cold terrain: deep cool charcoal
+        { 0.24f,  48,  53,  62 }, // Dark slate gray
+        { 0.47f, 102, 108, 118 }, // Neutral mid-gray ground / wall
+        { 0.69f, 154, 160, 168 }, // Crisp light silver-gray (broad warm clutter stays pure gray)
+        { 0.76f, 208, 126,  42 }, // Warm bronze-amber transition (zero false-color cubic fringe)
+        { 0.87f, 255, 132,  18 }, // Vivid saturated orange target
+        { 0.96f, 255, 224,  76 }, // Bright golden yellow core
+        { 1.00f, 255, 250, 218 }, // Crisp warm cream-white peak
+    };
+    build_palette(s_pal_spot, stops_spot, 8);
+
+    // 3. Draft palette: Vivid Cyan-Blue cold leaks -> Calm Slate Neutral -> Warm Amber
     static const pal_stop_t stops_draft[] = {
         { 0.00f,   0, 238, 255 }, // Freezing draft peak: electric cyan
         { 0.16f,   8, 152, 235 }, // Cold leak: vivid blue
@@ -256,8 +255,8 @@ void thermal_dsp_init(void)
     };
     build_palette(s_pal_draft, stops_draft, 7);
 
-    // 3. Night palette: True-black cold foliage/sky -> Deep Red -> Amber-Orange warm pop
-    // Zero blue channel! Preserves human scotopic dark adaptation.
+    // 4. Night palette: True-black cold foliage/sky -> Deep Red -> Amber-Orange warm pop
+    //    Strictly zero blue channel to preserve human scotopic dark adaptation.
     static const pal_stop_t stops_night[] = {
         { 0.00f,   0,   0,   0 },
         { 0.42f,   0,   0,   0 }, // Keep cold night background true black
@@ -270,7 +269,6 @@ void thermal_dsp_init(void)
     build_palette(s_pal_night, stops_night, 7);
 
     // Precompute 4-tap Q12 Catmull-Rom Cubic tables mapping [0..239] across pixel centers [0..31]
-    // Using half-pixel centered mapping: src = (i + 0.5) * 32 / 240 - 0.5
     for (int i = 0; i < VIEWPORT_SIZE; i++) {
         float src = ((float)i + 0.5f) * ((float)HTPA_WIDTH / (float)VIEWPORT_SIZE) - 0.5f;
         int base = (int)floorf(src);
@@ -278,7 +276,6 @@ void thermal_dsp_init(void)
         float t2 = t * t;
         float t3 = t2 * t;
 
-        // Catmull-Rom (a = -0.5): interpolating at sample centers, smooth C^1 across pixels
         float w0 = -0.5f * t + t2 - 0.5f * t3;
         float w1 = 1.0f - 2.5f * t2 + 1.5f * t3;
         float w2 = 0.5f * t + 2.0f * t2 - 1.5f * t3;
@@ -310,55 +307,28 @@ void thermal_dsp_init(void)
         }
     }
 
-    memset(s_nuc_off, 0, sizeof(s_nuc_off));
-    s_nuc_active = false;
-    s_nuc_capturing = false;
-    s_nuc_count = 0;
-    s_nuc_rms_c = 0.0f;
-    s_iir_primed = false;
-    s_iir_enabled = true;
-    s_salience_mode = THERMAL_SALIENCE_AUTO;
-    s_range_locked = false;
-    s_sigma_est = 0.18f;
-    thermal_dsp_reset_scene_calibration();
+    s_iir_primed    = false;
+    s_iir_enabled   = true;
+    s_range_locked  = false;
+    s_expose_locked = false;
+    s_has_tref      = false;
+    s_sigma_est     = 0.18f;
+    reset_tone_state();
 }
 
 void thermal_dsp_set_view(thermal_view_t view)
 {
     if (view >= THERMAL_VIEW_COUNT) view = THERMAL_VIEW_INSPECT;
-    s_view = view;
-    s_range_locked = false;
-    s_agc_primed = false;
-    s_phe_primed = false;
-    s_salience_primed = false;
-    s_scene_salience = 0.0f;
-    s_prev_beacon = false;
-    if (view == THERMAL_VIEW_DRAFT) {
-        s_has_tref = false; // Auto-seed T_ref from scene median until user taps wall
-    }
+    s_view          = view;
+    s_range_locked  = false;
+    s_expose_locked = false;
+    s_has_tref      = false;
+    reset_tone_state();
 }
 
 thermal_view_t thermal_dsp_get_view(void)
 {
     return s_view;
-}
-
-void thermal_dsp_set_salience_mode(thermal_salience_mode_t mode)
-{
-    if (mode > THERMAL_SALIENCE_STATIONARY_MOG) mode = THERMAL_SALIENCE_AUTO;
-    if (s_salience_mode != mode) {
-        s_salience_mode = mode;
-        s_salience_primed = false;
-        s_scene_salience = 0.0f;
-        if (mode == THERMAL_SALIENCE_STATIONARY_MOG) {
-            s_mog_frame_cnt = 0;
-        }
-    }
-}
-
-thermal_salience_mode_t thermal_dsp_get_salience_mode(void)
-{
-    return s_salience_mode;
 }
 
 void thermal_dsp_set_temporal_iir_enabled(bool enabled)
@@ -376,7 +346,14 @@ bool thermal_dsp_is_temporal_iir_enabled(void)
 
 void thermal_dsp_toggle_range_lock(void)
 {
-    s_range_locked = !s_range_locked;
+    if (s_expose_locked || s_range_locked) {
+        s_expose_locked = false;
+        s_range_locked  = false;
+        s_has_tref      = false;
+        s_phe_primed    = false;
+    } else {
+        s_range_locked = true;
+    }
 }
 
 bool thermal_dsp_is_range_locked(void)
@@ -384,130 +361,213 @@ bool thermal_dsp_is_range_locked(void)
     return s_range_locked;
 }
 
-void thermal_dsp_handle_tap(uint8_t nx, uint8_t ny)
+bool thermal_dsp_is_expose_locked(void)
 {
-    if (nx >= HTPA_WIDTH) nx = HTPA_WIDTH - 1;
-    if (ny >= HTPA_HEIGHT) ny = HTPA_HEIGHT - 1;
+    return s_expose_locked;
+}
 
-    if (s_view == THERMAL_VIEW_DRAFT) {
-        s_has_tref = true;
-        s_tref_x = nx;
-        s_tref_y = ny;
-        s_tref_c = s_iir_c[ny * HTPA_WIDTH + nx];
-        return;
+static void build_phe_curve_from_samples(const float *samples,
+                                         int n_samples,
+                                         float lo,
+                                         float hi,
+                                         float actual_span,
+                                         uint16_t plateau_count,
+                                         float max_gain_per_c,
+                                         float floor_resting,
+                                         bool is_expose_roi,
+                                         float *out_cdf)
+{
+    const float span = fmaxf(hi - lo, 0.5f);
+    const float bin_w = span / (float)THERMAL_PHE_BINS;
+    const float inv_bin_w = 1.0f / bin_w;
+
+    memset(s_phe_hist, 0, sizeof(s_phe_hist));
+    for (int i = 0; i < n_samples; i++) {
+        int b = (int)floorf((samples[i] - lo) * inv_bin_w);
+        if (b < 0) b = 0;
+        if (b >= THERMAL_PHE_BINS) b = THERMAL_PHE_BINS - 1;
+        s_phe_hist[b]++;
     }
 
-    if (s_has_spot) {
-        int dx = (int)nx - (int)s_spot_x;
-        int dy = (int)ny - (int)s_spot_y;
-        if (dx * dx + dy * dy <= 9) {
-            s_has_spot = false;
-            return;
+    uint32_t raw_sum_i = 0;
+    uint16_t h_clip[THERMAL_PHE_BINS];
+    for (int b = 0; b < THERMAL_PHE_BINS; b++) {
+        uint16_t hc = (s_phe_hist[b] < plateau_count) ? s_phe_hist[b] : plateau_count;
+        h_clip[b] = hc;
+        raw_sum_i += hc;
+    }
+
+    const float inv_raw_sum = 1.0f / fmaxf((float)raw_sum_i, 1.0f);
+
+    // Anti-boiling dynamic range envelope:
+    // - Uniform walls (actual_span <= 1.2 C) stay gain-capped at actual_span * max_gain_per_c (std <= 5 levels).
+    // - Real scenes (actual_span >= 4.0 C, e.g. 20/23/25 C) unlock full [0, 1] palette headroom.
+    // - Explicit Tap-to-Expose ROIs expand even subtle 2.0-3.0 C gradients to full dynamic range.
+    float target_span;
+    if (is_expose_roi) {
+        target_span = clampf((actual_span - 0.5f) * (1.0f / 1.8f), 0.25f, 1.0f);
+    } else if (actual_span <= 1.5f) {
+        target_span = clampf(actual_span * max_gain_per_c, 0.0f, 1.0f);
+    } else {
+        float low_env = clampf(1.5f * max_gain_per_c, 0.0f, 1.0f);
+        float ramp = clampf((actual_span - 1.5f) * (1.0f / 2.5f), 0.0f, 1.0f);
+        target_span = low_env + (1.0f - low_env) * ramp;
+    }
+
+    // Preserve physical spacing across empty bins whenever true scene span > 1.8 C
+    const float span_ramp = clampf((actual_span - (is_expose_roi ? 1.0f : 1.8f)) * (1.0f / 2.2f), 0.0f, 1.0f);
+    const float lin_blend = 0.45f * span_ramp;
+    const float lin_step  = lin_blend * (1.0f / (float)THERMAL_PHE_BINS);
+    const float phe_scale = 1.0f - lin_blend;
+
+    // Prevent any single flat background bin from hogging > 26% of the palette while keeping
+    // 1-2 px rare hot outliers (e.g. 1-px 85 C PCB short) vividly separated at the top.
+    const float single_bin_cap = fmaxf(max_gain_per_c * bin_w, 0.26f * span_ramp);
+
+    float step[THERMAL_PHE_BINS];
+    float total_span = 0.0f;
+    for (int b = 0; b < THERMAL_PHE_BINS; b++) {
+        float st = lin_step;
+        if (h_clip[b] > 0) {
+            float min_occ = (s_phe_hist[b] <= 2) ? fminf(0.06f, single_bin_cap) : 0.0f;
+            float hist_st = fmaxf(phe_scale * (float)h_clip[b] * inv_raw_sum, min_occ);
+            st += hist_st;
         }
+        if (st > single_bin_cap) st = single_bin_cap;
+        step[b] = st;
+        total_span += st;
     }
-    s_has_spot = true;
-    s_spot_x = nx;
-    s_spot_y = ny;
-}
 
-static void apply_nuc_from_mean_grid(const float *mean_grid)
-{
-    memcpy(s_sort_scratch, mean_grid, sizeof(s_sort_scratch));
-    sort_floats(s_sort_scratch, HTPA_PIXELS);
-    float med_all = 0.5f * (s_sort_scratch[511] + s_sort_scratch[512]);
-
-    float sum_sq = 0.0f;
-    for (int i = 0; i < HTPA_PIXELS; i++) {
-        float off = clampf(mean_grid[i] - med_all, -3.0f, 3.0f);
-        s_nuc_off[i] = off;
-        sum_sq += off * off;
-    }
-    s_nuc_rms_c = sqrtf(sum_sq * (1.0f / (float)HTPA_PIXELS));
-    s_nuc_capturing = false;
-    s_nuc_active = true;
-    s_iir_primed = false;
-    thermal_dsp_reset_scene_calibration();
-}
-
-void thermal_dsp_calibrate_flat_field(const float *frames_c, int num_frames)
-{
-    if (!frames_c || num_frames <= 0) return;
-    memset(s_nuc_accum, 0, sizeof(s_nuc_accum));
-    for (int f = 0; f < num_frames; f++) {
-        const float *fr = frames_c + (size_t)f * HTPA_PIXELS;
-        for (int i = 0; i < HTPA_PIXELS; i++) {
-            float v = fr[i];
-            if (isfinite(v) && v >= -40.0f && v <= 300.0f) {
-                s_nuc_accum[i] += v;
-            }
+    // Normalize step weights cleanly to target_span (never amplifying flat-wall noise!)
+    if (total_span > 1e-5f) {
+        float scale = (actual_span <= 1.5f && !is_expose_roi)
+                    ? fminf(1.0f, target_span / total_span)
+                    : (target_span / total_span);
+        for (int b = 0; b < THERMAL_PHE_BINS; b++) {
+            step[b] *= scale;
         }
+        total_span *= scale;
     }
-    float inv_m = 1.0f / (float)num_frames;
-    for (int i = 0; i < HTPA_PIXELS; i++) {
-        s_nuc_accum[i] *= inv_m;
+
+    float floor_off = floor_resting * (1.0f - total_span);
+    out_cdf[0] = floor_off;
+    for (int b = 0; b < THERMAL_PHE_BINS; b++) {
+        out_cdf[b + 1] = out_cdf[b] + step[b];
     }
-    apply_nuc_from_mean_grid(s_nuc_accum);
 }
 
-void thermal_dsp_nuc_start(void)
+bool thermal_dsp_toggle_expose(uint8_t nx, uint8_t ny)
 {
-    s_nuc_capturing = true;
-    s_nuc_count = 0;
-    memset(s_nuc_accum, 0, sizeof(s_nuc_accum));
-}
-
-bool thermal_dsp_nuc_trigger_or_clear(void)
-{
-    if (s_nuc_active && !s_nuc_capturing) {
-        thermal_dsp_clear_nuc();
+    if (s_expose_locked || s_range_locked) {
+        s_expose_locked = false;
+        s_range_locked  = false;
+        s_has_tref      = false;
+        s_phe_primed    = false;
         return false;
     }
-    if (!s_nuc_capturing) {
-        thermal_dsp_nuc_start();
+
+    if (!s_iir_primed) {
+        return false;
     }
+
+    if (nx >= HTPA_WIDTH)  nx = HTPA_WIDTH - 1;
+    if (ny >= HTPA_HEIGHT) ny = HTPA_HEIGHT - 1;
+
+    const view_preset_t *p = &s_presets[s_view];
+
+    // Collect 9x9 clamped ROI around tapped pixel (nx, ny)
+    float roi[81];
+    int n = 0;
+    int r0 = (int)ny - 4;
+    int r1 = (int)ny + 4;
+    int c0 = (int)nx - 4;
+    int c1 = (int)nx + 4;
+    if (r0 < 0) r0 = 0;
+    if (c0 < 0) c0 = 0;
+    if (r1 >= HTPA_HEIGHT) r1 = HTPA_HEIGHT - 1;
+    if (c1 >= HTPA_WIDTH)  c1 = HTPA_WIDTH - 1;
+
+    for (int r = r0; r <= r1; r++) {
+        for (int c = c0; c <= c1; c++) {
+            roi[n++] = s_iir_c[r * HTPA_WIDTH + c];
+        }
+    }
+    if (n <= 0) return false;
+
+    sort_floats(roi, n);
+    float lo  = (n >= 16) ? roi[1]     : roi[0];
+    float hi  = (n >= 16) ? roi[n - 2] : roi[n - 1];
+    float med = roi[n >> 1];
+    float actual_roi_span = fmaxf(hi - lo, 0.0f);
+
+    if (!p->use_phe) {
+        // Draft mode: anchor T_ref to tapped ROI median and lock cold-draft span around ROI
+        s_has_tref = true;
+        s_tref_x   = nx;
+        s_tref_y   = ny;
+        s_tref_c   = med;
+        float below = fmaxf(med - lo, 1.2f);
+        float t_min = med - below;
+        float t_max = med + below * 0.75f;
+        if (t_max < hi) t_max = fminf(hi, med + below * 1.15f);
+        if ((t_max - t_min) < p->min_span_c) {
+            float pad = 0.5f * (p->min_span_c - (t_max - t_min));
+            t_min -= pad;
+            t_max += pad;
+        }
+        s_agc_min = t_min;
+        s_agc_max = t_max;
+    } else {
+        float pad = 0.12f * actual_roi_span;
+        float lo_w = lo - pad;
+        float hi_w = hi + pad;
+        if ((hi_w - lo_w) < p->min_span_c) {
+            float mid = 0.5f * (lo + hi);
+            lo_w = mid - 0.5f * p->min_span_c;
+            hi_w = mid + 0.5f * p->min_span_c;
+        }
+        s_agc_min = lo_w;
+        s_agc_max = hi_w;
+
+        // Build dedicated ROI-focused PHE curve immediately so off-ROI hot/cold distractors clip cleanly
+        uint16_t roi_plateau = (uint16_t)((n > 18) ? (n / 12) : 2);
+        if (roi_plateau < 2) roi_plateau = 2;
+        build_phe_curve_from_samples(roi, n, s_agc_min, s_agc_max, actual_roi_span,
+                                     roi_plateau, p->max_gain_per_c, p->floor_resting,
+                                     true, s_phe_smooth_cdf);
+        s_phe_primed = true;
+    }
+
+    s_agc_primed    = true;
+    s_range_locked  = true;
+    s_expose_locked = true;
+    s_expose_x      = nx;
+    s_expose_y      = ny;
     return true;
-}
-
-void thermal_dsp_clear_nuc(void)
-{
-    s_nuc_active = false;
-    s_nuc_capturing = false;
-    s_nuc_count = 0;
-    s_nuc_rms_c = 0.0f;
-    memset(s_nuc_off, 0, sizeof(s_nuc_off));
-    s_iir_primed = false;
-    thermal_dsp_reset_scene_calibration();
-}
-
-bool thermal_dsp_is_nuc_active(void)
-{
-    return s_nuc_active;
 }
 
 void thermal_dsp_reset_filter(void)
 {
     s_iir_primed = false;
-    thermal_dsp_reset_scene_calibration();
+    reset_tone_state();
 }
 
 void thermal_dsp_sync_frozen_meta(thermal_dsp_out_t *out)
 {
-    out->range_locked = s_range_locked;
-    out->has_tref     = s_has_tref;
-    out->tref_x       = s_tref_x;
-    out->tref_y       = s_tref_y;
-    out->tref_c       = s_has_tref ? s_tref_c : out->median_c;
-    out->has_spot     = s_has_spot;
-    out->spot_x       = s_spot_x;
-    out->spot_y       = s_spot_y;
-    out->spot_c       = s_has_spot ? out->filtered_c[s_spot_y * 32 + s_spot_x]
-                                   : out->center_c;
-    out->nuc_active   = s_nuc_active;
+    out->range_locked  = s_range_locked;
+    out->expose_locked = s_expose_locked;
+    out->expose_x      = s_expose_x;
+    out->expose_y      = s_expose_y;
+    out->has_tref      = s_has_tref;
+    out->tref_x        = s_tref_x;
+    out->tref_y        = s_tref_y;
+    out->tref_c        = s_has_tref ? s_tref_c : out->median_c;
 }
 
 static const uint16_t *get_view_palette(thermal_view_t v)
 {
     switch (v) {
+        case THERMAL_VIEW_SPOT:  return s_pal_spot;
         case THERMAL_VIEW_DRAFT: return s_pal_draft;
         case THERMAL_VIEW_NIGHT: return s_pal_night;
         default:                 return s_pal_inspect;
@@ -519,8 +579,8 @@ static inline bool is_valid_temp_c(float t)
     return isfinite(t) && (t >= -40.0f) && (t <= 300.0f);
 }
 
-// Stage 0: Sanitize invalid/dead pixels via order-independent 3x3 valid neighbor median, then subtract NUC
-static void sanitize_and_apply_nuc(const float *raw_in, float *clean_out)
+// Stage 0: Sanitize invalid/dead pixels via order-independent 3x3 valid neighbor median
+static void sanitize_frame(const float *raw_in, float *clean_out)
 {
     bool any_bad = false;
     for (int i = 0; i < HTPA_PIXELS; i++) {
@@ -531,9 +591,7 @@ static void sanitize_and_apply_nuc(const float *raw_in, float *clean_out)
     }
 
     if (!any_bad) {
-        for (int i = 0; i < HTPA_PIXELS; i++) {
-            clean_out[i] = raw_in[i] - (s_nuc_active ? s_nuc_off[i] : 0.0f);
-        }
+        memcpy(clean_out, raw_in, HTPA_PIXELS * sizeof(float));
         return;
     }
 
@@ -575,7 +633,7 @@ static void sanitize_and_apply_nuc(const float *raw_in, float *clean_out)
                     val = fallback_med;
                 }
             }
-            clean_out[idx] = val - (s_nuc_active ? s_nuc_off[idx] : 0.0f);
+            clean_out[idx] = val;
         }
     }
 }
@@ -642,7 +700,39 @@ static inline float sat_ring_mean(int r, int c, int r_in, int r_out)
     return (cnt > 0) ? ((so - si) / (float)cnt) : 0.0f;
 }
 
-// Stage 3 Mode B: 3-Scale Integral Hollow-Ring Center-Surround DoG (preserves 100% of 1-px specks + non-hollowing)
+// 4-cardinal directional surround: returns the 2nd-warmest of {N, S, E, W}
+// pixels at radial offset `dist` (`tan_half = 0` keeps probes strictly aligned on row/col
+// so straight horizons and warm-canopy edges never bleed across a step edge).
+// - Compact targets of width <= dist (1-px specks, animals, humans) have >=3 probes in ambient -> 100% undiluted dT.
+// - Broad sunlit canopies/walls (>= 2*dist+1 across) have >=2 probes on the same warm surface -> 0.0 C false anomaly,
+//   including all edges and corners bordering 4 C cold sky!
+static inline float sat_cardinal_second_max(const float *src, int r, int c, int dist)
+{
+    float lobes[4];
+    int n = 0;
+    if (r - dist >= 0)           lobes[n++] = src[(r - dist) * HTPA_WIDTH + c];
+    if (r + dist < HTPA_HEIGHT)  lobes[n++] = src[(r + dist) * HTPA_WIDTH + c];
+    if (c - dist >= 0)           lobes[n++] = src[r * HTPA_WIDTH + (c - dist)];
+    if (c + dist < HTPA_WIDTH)   lobes[n++] = src[r * HTPA_WIDTH + (c + dist)];
+    if (n <= 0) return 0.0f;
+    // Partial descending sort to get top-2 values (max1 >= max2)
+    float max1 = -1e30f;
+    float max2 = -1e30f;
+    for (int i = 0; i < n; i++) {
+        float v = lobes[i];
+        if (v > max1) {
+            max2 = max1;
+            max1 = v;
+        } else if (v > max2) {
+            max2 = v;
+        }
+    }
+    return (n >= 3) ? max2 : max1;
+}
+
+// Stage 3: Handheld Multi-Scale Directional Top-Hat Warm Salience Engine (zero stillness required)
+// Separates compact warm targets (1-px specks, pets, humans, hot components) from broad sunlit
+// canopies and cold-sky horizons without tripod calibration.
 static void compute_moving_local_anomaly(const float *src, float *anomaly_out)
 {
     const int stride = HTPA_WIDTH + 1;
@@ -662,21 +752,18 @@ static void compute_moving_local_anomaly(const float *src, float *anomaly_out)
         for (int c = 0; c < HTPA_WIDTH; c++) {
             int idx = r * HTPA_WIDTH + c;
             float tc = src[idx];
-            float c3_sum;
-            int c3_area;
-            sat_box_sum(r - 1, c - 1, r + 2, c + 2, &c3_sum, &c3_area);
-            float c3 = c3_sum / (float)c3_area;
 
-            float core_fine = (tc > c3) ? tc : c3;
-            float bg_fine   = sat_ring_mean(r, c, 1, 2); // 5x5 \ 3x3 ring (1-2 px distant specks)
-            float bg_mid    = sat_ring_mean(r, c, 3, 5); // 11x11 \ 7x7 ring (human head/torso)
-            float bg_wide   = sat_ring_mean(r, c, 5, 9); // 19x19 \ 11x11 ring (prevents close-up hollowing)
+            float bg_fine = sat_cardinal_second_max(src, r, c, 2); // 1-2 px distant warm specks
+            float bg_mid  = sat_cardinal_second_max(src, r, c, 4); // 2-4 px animals / human heads / torsos
+            float bg_wide = sat_cardinal_second_max(src, r, c, 6); // 5-6 px close-up people / pets
 
-            float d_fine = core_fine - bg_fine;
-            float d_mid  = c3 - bg_mid;
-            float d_wide = 0.45f * (c3 - bg_wide);
+            float d_fine = tc - bg_fine;
+            float d_mid  = tc - bg_mid;
+            // Gate wide scale so it only prevents hollowing on targets that aren't broad flat canopies
+            float d_wide = (d_mid > 0.25f) ? (0.65f * (tc - bg_wide)) : 0.0f;
 
-            s_sort_scratch[idx] = fabsf(tc - bg_fine) / s_corner_noise_w[idx];
+            float bg_ring = sat_ring_mean(r, c, 1, 2);
+            s_sort_scratch[idx] = fabsf(tc - bg_ring) / s_corner_noise_w[idx];
 
             float best = 0.0f;
             if (d_fine > best) best = d_fine;
@@ -693,7 +780,7 @@ static void compute_moving_local_anomaly(const float *src, float *anomaly_out)
     if (mad_sigma < 0.14f) mad_sigma = 0.14f;
 
     float onset_base = fmaxf(0.55f, 3.0f * mad_sigma);
-    float span_base  = fmaxf(2.20f, 5.0f * mad_sigma);
+    float span_base  = fmaxf(1.50f, 4.5f * mad_sigma);
 
     for (int i = 0; i < HTPA_PIXELS; i++) {
         float cw = 0.65f + 0.35f * s_corner_noise_w[i];
@@ -701,146 +788,6 @@ static void compute_moving_local_anomaly(const float *src, float *anomaly_out)
         s_local_snr[i] = s_local_snr[i] / (mad_sigma * s_corner_noise_w[i]);
         anomaly_out[i] = clampf((d_best - onset_base * cw) / (span_base * cw), 0.0f, 1.0f);
     }
-}
-
-// Stage 3 Mode A: Protected K=3 Per-Pixel Online EM Mixture of Gaussians
-static bool compute_stationary_mog_anomaly(const float *src, float *anomaly_out, bool advance_state)
-{
-    bool reset_triggered = false;
-
-    if (s_mog_frame_cnt == 0) {
-        for (int i = 0; i < HTPA_PIXELS; i++) {
-            s_mog_w[0][i]   = 1.0f;
-            s_mog_mu[0][i]  = src[i];
-            s_mog_var[0][i] = 0.25f;
-            for (int k = 1; k < MOG_K; k++) {
-                s_mog_w[k][i]   = 0.0f;
-                s_mog_mu[k][i]  = src[i];
-                s_mog_var[k][i] = 0.25f;
-            }
-            anomaly_out[i] = 0.0f;
-            s_local_snr[i] = 0.0f;
-        }
-        if (advance_state) {
-            s_mog_frame_cnt = 1;
-        }
-        return false;
-    }
-
-    // Step 3A.1: Evaluate Z-scores BEFORE parameter update across established background modes (w >= 0.20)
-    int shifted_cnt = 0;
-    float warmup_gate = clampf(((float)s_mog_frame_cnt - 5.0f) * 0.1f, 0.0f, 1.0f);
-
-    for (int i = 0; i < HTPA_PIXELS; i++) {
-        float min_z_raw = 1e9f;
-        float min_z_pol = 1e9f;
-        float best_signed_z = 0.0f;
-
-        for (int k = 0; k < MOG_K; k++) {
-            if (s_mog_w[k][i] >= MOG_BG_WEIGHT_THRESH) {
-                float delta = src[i] - s_mog_mu[k][i];
-                float inv_sig = 1.0f / sqrtf(s_mog_var[k][i]);
-                float z_raw = fabsf(delta) * inv_sig;
-                float pol = (delta >= 0.0f) ? WARM_POLARITY_SCALE : COLD_POLARITY_SCALE;
-                float z_pol = pol * z_raw;
-                if (z_raw < min_z_raw) {
-                    min_z_raw = z_raw;
-                    best_signed_z = delta * inv_sig;
-                }
-                if (z_pol < min_z_pol) {
-                    min_z_pol = z_pol;
-                }
-            }
-        }
-
-        if (min_z_raw > 3.5f) {
-            shifted_cnt++;
-        }
-        s_local_snr[i] = best_signed_z;
-        anomaly_out[i] = warmup_gate * clampf((min_z_pol - MOG_Z_ONSET) * (1.0f / (MOG_Z_FULL - MOG_Z_ONSET)),
-                                              0.0f, 1.0f);
-    }
-
-    // Step 3A.2: Global camera-bump / scene-shift detector (> 40% shifted pixels)
-    if (shifted_cnt > (int)(0.40f * (float)HTPA_PIXELS)) {
-        reset_triggered = true;
-        for (int i = 0; i < HTPA_PIXELS; i++) {
-            anomaly_out[i] = 0.0f;
-            s_local_snr[i] = 0.0f;
-            if (advance_state) {
-                s_mog_w[0][i]   = 1.0f;
-                s_mog_mu[0][i]  = src[i];
-                s_mog_var[0][i] = 0.25f;
-                for (int k = 1; k < MOG_K; k++) {
-                    s_mog_w[k][i]   = 0.0f;
-                    s_mog_mu[k][i]  = src[i];
-                    s_mog_var[k][i] = 0.25f;
-                }
-            }
-        }
-        if (advance_state) {
-            s_mog_frame_cnt = 1; // Set to 1 since state was just initialized to current frame
-        }
-        return reset_triggered;
-    }
-
-    if (!advance_state) {
-        return false;
-    }
-
-    // Step 3A.3: Protected K=3 Online EM Update
-    const bool is_warmup = (s_mog_frame_cnt < MOG_WARMUP_FRAMES);
-    for (int i = 0; i < HTPA_PIXELS; i++) {
-        // Order modes k0, k1, k2 by descending weight
-        int ord[3] = { 0, 1, 2 };
-        if (s_mog_w[ord[1]][i] > s_mog_w[ord[0]][i]) { int t = ord[0]; ord[0] = ord[1]; ord[1] = t; }
-        if (s_mog_w[ord[2]][i] > s_mog_w[ord[1]][i]) { int t = ord[1]; ord[1] = ord[2]; ord[2] = t; }
-        if (s_mog_w[ord[1]][i] > s_mog_w[ord[0]][i]) { int t = ord[0]; ord[0] = ord[1]; ord[1] = t; }
-
-        int m = -1;
-        for (int idx_k = 0; idx_k < MOG_K; idx_k++) {
-            int k = ord[idx_k];
-            if (s_mog_w[k][i] > 0.0f) {
-                float z = fabsf(src[i] - s_mog_mu[k][i]) / sqrtf(s_mog_var[k][i]);
-                if (z <= MOG_Z_MATCH) {
-                    m = k;
-                    break;
-                }
-            }
-        }
-
-        if (m != -1) {
-            float lr = is_warmup ? MOG_ALPHA_WARMUP
-                     : ((s_mog_w[m][i] >= MOG_BG_WEIGHT_THRESH) ? MOG_ALPHA_BG_CRUISE : MOG_ALPHA_FG_CRUISE);
-            float w_sum = 0.0f;
-            for (int k = 0; k < MOG_K; k++) {
-                s_mog_w[k][i] = (1.0f - lr) * s_mog_w[k][i] + ((k == m) ? lr : 0.0f);
-                w_sum += s_mog_w[k][i];
-            }
-            float inv_w = (w_sum > 1e-6f) ? (1.0f / w_sum) : 1.0f;
-            for (int k = 0; k < MOG_K; k++) {
-                s_mog_w[k][i] *= inv_w;
-            }
-            float diff = src[i] - s_mog_mu[m][i];
-            s_mog_mu[m][i] += lr * diff;
-            s_mog_var[m][i] = clampf((1.0f - lr) * s_mog_var[m][i] + lr * diff * diff,
-                                     MOG_MIN_VAR_C2, MOG_MAX_VAR_C2);
-        } else {
-            // Seed weakest slot ord[2] so bimodal background slots ord[0] & ord[1] remain intact!
-            int u = ord[2];
-            s_mog_mu[u][i]  = src[i];
-            s_mog_var[u][i] = 0.25f;
-            const float seed_w = 0.05f;
-            float keep_sum = s_mog_w[ord[0]][i] + s_mog_w[ord[1]][i];
-            float scale = (keep_sum > 1e-6f) ? ((1.0f - seed_w) / keep_sum) : 0.475f;
-            s_mog_w[ord[0]][i] *= scale;
-            s_mog_w[ord[1]][i] *= scale;
-            s_mog_w[u][i]       = seed_w;
-        }
-    }
-
-    s_mog_frame_cnt++;
-    return false;
 }
 
 static void run_salient_pipeline(thermal_dsp_out_t *out, bool advance_state)
@@ -873,11 +820,12 @@ static void run_salient_pipeline(thermal_dsp_out_t *out, bool advance_state)
         if (v > f_max) f_max = v;
     }
 
-    // 2. Tone-mapping curve: Gain-Capped PHE (Inspect/Night) or T_ref Linear Isotherm (Draft)
+    // 2. Tone-mapping curve: Gain-Capped PHE (Inspect/Spot/Night) or T_ref Linear Isotherm (Draft)
     if (p->use_phe) {
         float lo_raw = s_sort_scratch[p->phe_low_idx];
         // Keep hot top-end unclipped so 1-px hot wires, PCB shorts & distant warm specks stay distinct
         float hi_raw = fmaxf(s_sort_scratch[HTPA_PIXELS - 1], f_max);
+        float actual_span = fmaxf(hi_raw - lo_raw, 0.0f);
 
         float lo_target = lo_raw;
         float hi_target = hi_raw;
@@ -911,58 +859,9 @@ static void run_salient_pipeline(thermal_dsp_out_t *out, bool advance_state)
         const float inv_bin_w = 1.0f / bin_w;
 
         if (!s_range_locked && (!s_phe_primed || advance_state)) {
-            memset(s_phe_hist, 0, sizeof(s_phe_hist));
-            for (int i = 0; i < HTPA_PIXELS; i++) {
-                int b = (int)floorf((s_base_c[i] - s_agc_min) * inv_bin_w);
-                if (b < 0) b = 0;
-                if (b >= THERMAL_PHE_BINS) b = THERMAL_PHE_BINS - 1;
-                s_phe_hist[b]++;
-            }
-
-            uint32_t raw_sum_i = 0;
-            uint16_t h_clip[THERMAL_PHE_BINS];
-            for (int b = 0; b < THERMAL_PHE_BINS; b++) {
-                uint16_t hc = (s_phe_hist[b] < p->plateau_count) ? s_phe_hist[b] : p->plateau_count;
-                h_clip[b] = hc;
-                raw_sum_i += hc;
-            }
-
-            const float inv_raw_sum = 1.0f / fmaxf((float)raw_sum_i, 1.0f);
-            const float max_step = p->max_gain_per_c * bin_w;
-            // On wide-span scenes (span > min_span_c), preserve physical gap across empty bins
-            // while keeping lin_blend == 0.0 on uniform indoor walls (span == min_span_c).
-            const float lin_blend = 0.30f * clampf((span - p->min_span_c) * 0.08f, 0.0f, 1.0f);
-            const float lin_step  = lin_blend * (1.0f / (float)THERMAL_PHE_BINS);
-            const float phe_scale = 1.0f - lin_blend;
-            float step[THERMAL_PHE_BINS];
-            float total_span = 0.0f;
-
-            for (int b = 0; b < THERMAL_PHE_BINS; b++) {
-                float st = lin_step;
-                if (h_clip[b] > 0) {
-                    // Give sparse 1-2 px hotspot bins a visible step (bounded by max_step)
-                    float min_occ = (s_phe_hist[b] <= 2) ? fminf(0.06f, max_step) : 0.0f;
-                    float hist_st = fmaxf(phe_scale * (float)h_clip[b] * inv_raw_sum, min_occ);
-                    st += hist_st;
-                }
-                if (st > max_step) st = max_step;
-                step[b] = st;
-                total_span += st;
-            }
-
-            if (total_span > 1.0f) {
-                float inv_tot = 1.0f / total_span;
-                for (int b = 0; b < THERMAL_PHE_BINS; b++) {
-                    step[b] *= inv_tot;
-                }
-                total_span = 1.0f;
-            }
-
-            float floor_off = p->floor_resting * (1.0f - total_span);
-            s_phe_edge_cdf[0] = floor_off;
-            for (int b = 0; b < THERMAL_PHE_BINS; b++) {
-                s_phe_edge_cdf[b + 1] = s_phe_edge_cdf[b] + step[b];
-            }
+            build_phe_curve_from_samples(s_base_c, HTPA_PIXELS, s_agc_min, s_agc_max, actual_span,
+                                         p->plateau_count, p->max_gain_per_c, p->floor_resting,
+                                         false, s_phe_edge_cdf);
 
             if (!s_phe_primed) {
                 memcpy(s_phe_smooth_cdf, s_phe_edge_cdf, sizeof(s_phe_smooth_cdf));
@@ -981,6 +880,7 @@ static void run_salient_pipeline(thermal_dsp_out_t *out, bool advance_state)
                     resampled[k] = s_phe_smooth_cdf[idx_o] * (1.0f - fr_o) + s_phe_smooth_cdf[idx_o + 1] * fr_o;
                 }
 
+                const float max_step = p->max_gain_per_c * bin_w;
                 s_phe_smooth_cdf[0] = resampled[0] + PHE_LUT_ALPHA * (s_phe_edge_cdf[0] - resampled[0]);
                 for (int b = 0; b < THERMAL_PHE_BINS; b++) {
                     float v = resampled[b + 1] + PHE_LUT_ALPHA * (s_phe_edge_cdf[b + 1] - resampled[b + 1]);
@@ -1047,37 +947,9 @@ static void run_salient_pipeline(thermal_dsp_out_t *out, bool advance_state)
         out->saliency_32[i] = clampf(out->saliency_32[i] + p->detail_gain_per_c * d_clean, 0.0f, 1.0f);
     }
 
-    // 4. Dual-Mode Scene Calibration & Salient Anomaly Engine
-    bool use_mog = false;
-    if (s_salience_mode == THERMAL_SALIENCE_STATIONARY_MOG) {
-        use_mog = true;
-    } else if (s_salience_mode == THERMAL_SALIENCE_MOVING_LOCAL) {
-        use_mog = false;
-    } else {
-        // THERMAL_SALIENCE_AUTO: engage K=3 MoG automatically when camera is propped still
-        if (s_quiet_frac < 0.88f) {
-            s_mog_frame_cnt = 0;
-        }
-        use_mog = (s_still_frames >= 15U);
-    }
+    // 4. Handheld 3-Scale Hollow-Ring Warm Salience Engine (zero stillness required)
+    compute_moving_local_anomaly(out->filtered_c, out->anomaly_32);
 
-    bool reset_trig = false;
-    if (use_mog) {
-        reset_trig = compute_stationary_mog_anomaly(out->filtered_c, out->anomaly_32, advance_state);
-        if (reset_trig && s_salience_mode == THERMAL_SALIENCE_AUTO) {
-            s_still_frames = 0;
-            compute_moving_local_anomaly(out->filtered_c, out->anomaly_32);
-            use_mog = false;
-        }
-    } else {
-        compute_moving_local_anomaly(out->filtered_c, out->anomaly_32);
-    }
-
-    out->mog_active            = use_mog;
-    out->mog_calibrated        = use_mog && (s_mog_frame_cnt >= 15U);
-    out->scene_reset_triggered = reset_trig;
-
-    // Update smooth sceneSalience (supports both >=3 px targets and noise-gated 1-px warm specks)
     memcpy(s_sort_scratch, out->anomaly_32, sizeof(s_sort_scratch));
     sort_floats(s_sort_scratch, HTPA_PIXELS);
     float a_top = fmaxf(s_sort_scratch[HTPA_PIXELS - 3], 0.75f * s_sort_scratch[HTPA_PIXELS - 1]);
@@ -1089,10 +961,20 @@ static void run_salient_pipeline(thermal_dsp_out_t *out, bool advance_state)
     }
     out->scene_salience = s_scene_salience;
 
-    // Apply monotonic non-clipping Spotlight fusion in Night view (or when explicit salience mode is requested)
-    bool apply_spotlight = p->auto_spotlight ||
-                           (s_salience_mode != THERMAL_SALIENCE_AUTO && s_view != THERMAL_VIEW_DRAFT);
-    if (apply_spotlight) {
+    // 4B. View-specific perceptual salience fusion
+    if (p->spot_color_pop) {
+        // SPOT mode: crisp grayscale terrain [0..0.68] + vivid orange-gold ONLY on locally warm targets [0.73..0.99]
+        for (int i = 0; i < HTPA_PIXELS; i++) {
+            float b_val = out->saliency_32[i];
+            float a = out->anomaly_32[i];
+            float bg_gray = 0.68f * b_val * (1.0f - 0.16f * s_scene_salience * (1.0f - a));
+            float t_pop = clampf((a - 0.15f) * (1.0f / 0.55f), 0.0f, 1.0f);
+            float a_pop = t_pop * t_pop * (3.0f - 2.0f * t_pop); // smoothstep into vivid orange
+            float warm_target = 0.74f + 0.25f * (0.45f * a + 0.55f * b_val);
+            out->saliency_32[i] = clampf(bg_gray * (1.0f - a_pop) + warm_target * a_pop, 0.0f, 1.0f);
+        }
+    } else if (p->night_spotlight) {
+        // NIGHT mode: monotonic non-clipping clutter recession + warm spotlight
         for (int i = 0; i < HTPA_PIXELS; i++) {
             float a = out->anomaly_32[i];
             float gamma_bg = 1.0f + BG_SUPPRESS_GAMMA * s_scene_salience * (1.0f - a);
@@ -1116,12 +998,11 @@ static void run_salient_pipeline(thermal_dsp_out_t *out, bool advance_state)
             for (int c = 1; c < HTPA_WIDTH - 1; c++) {
                 int idx = r * HTPA_WIDTH + c;
                 float snr = s_local_snr[idx];
-                // Mild spatial continuity bonus near previous lock prevents bracket jitter
                 if (s_prev_beacon) {
                     int dr = r - (int)s_prev_by;
                     int dc = c - (int)s_prev_bx;
                     if (dr * dr + dc * dc <= 4) {
-                        snr *= 1.15f;
+                        snr += 0.65f;
                     }
                 }
                 if (snr > best_snr) {
@@ -1131,52 +1012,45 @@ static void run_salient_pipeline(thermal_dsp_out_t *out, bool advance_state)
                 }
             }
         }
-
-        float peak_c = out->filtered_c[best_r * HTPA_WIDTH + best_c];
-        float snr_gate = s_prev_beacon ? 3.3f : 4.1f;
-        if (best_snr >= snr_gate && peak_c >= median_c + 1.3f) {
+        float raw_best_snr = s_local_snr[best_r * HTPA_WIDTH + best_c];
+        float raw_best_c   = out->filtered_c[best_r * HTPA_WIDTH + best_c];
+        float snr_thresh   = s_prev_beacon ? 3.2f : 4.2f;
+        float dt_thresh    = s_prev_beacon ? 1.0f : 1.4f;
+        if (raw_best_snr >= snr_thresh && (raw_best_c - median_c) >= dt_thresh) {
             out->beacon_active = true;
-            out->beacon_x = (uint8_t)best_c;
-            out->beacon_y = (uint8_t)best_r;
-            out->beacon_c = peak_c;
-            out->beacon_snr = best_snr;
-            s_prev_beacon = true;
-            s_prev_bx = (uint8_t)best_c;
-            s_prev_by = (uint8_t)best_r;
-        } else {
+            out->beacon_x      = (uint8_t)best_c;
+            out->beacon_y      = (uint8_t)best_r;
+            out->beacon_c      = raw_best_c;
+            out->beacon_snr    = raw_best_snr;
+            if (advance_state) {
+                s_prev_beacon = true;
+                s_prev_bx     = (uint8_t)best_c;
+                s_prev_by     = (uint8_t)best_r;
+            }
+        } else if (advance_state) {
             s_prev_beacon = false;
         }
     }
 
-    // 6. Populate output telemetry fields
+    // 6. Populate output metadata
     out->median_c = median_c;
-    out->center_c = 0.25f * (out->filtered_c[15 * 32 + 15] +
-                             out->filtered_c[15 * 32 + 16] +
-                             out->filtered_c[16 * 32 + 15] +
-                             out->filtered_c[16 * 32 + 16]);
-
-    out->disp_min_c   = s_agc_min;
-    out->disp_max_c   = s_agc_max;
-    out->range_locked = s_range_locked;
-
-    out->has_tref = s_has_tref;
-    out->tref_x   = s_tref_x;
-    out->tref_y   = s_tref_y;
-    out->tref_c   = s_has_tref ? s_tref_c : median_c;
-
-    out->has_spot = s_has_spot;
-    out->spot_x   = s_spot_x;
-    out->spot_y   = s_spot_y;
-    out->spot_c   = s_has_spot ? out->filtered_c[s_spot_y * 32 + s_spot_x] : out->center_c;
-
+    out->center_c = 0.25f * (out->filtered_c[15 * 32 + 15] + out->filtered_c[15 * 32 + 16]
+                           + out->filtered_c[16 * 32 + 15] + out->filtered_c[16 * 32 + 16]);
+    out->disp_min_c    = s_agc_min;
+    out->disp_max_c    = s_agc_max;
+    out->range_locked  = s_range_locked;
+    out->expose_locked = s_expose_locked;
+    out->expose_x      = s_expose_x;
+    out->expose_y      = s_expose_y;
+    out->has_tref      = s_has_tref;
+    out->tref_x        = s_tref_x;
+    out->tref_y        = s_tref_y;
+    out->tref_c        = s_has_tref ? s_tref_c : median_c;
     out->palette_lut   = get_view_palette(s_view);
     out->view          = s_view;
-    out->nuc_active    = s_nuc_active;
-    out->nuc_capturing = s_nuc_capturing;
-    out->nuc_progress  = s_nuc_count;
-    out->nuc_rms_c     = s_nuc_rms_c;
 
-    // 7. Quantize float32 saliency_32 [0, 1] into Q8 [0..255*256] and run Pass 1 horizontal Q12 Catmull-Rom cubic
+    // 7. Pass 1 of separable 2D Q12 Clamped Catmull-Rom Cubic upscaling (32x32 -> 32x240)
+    //    Strictly operates on float32 [0, 1] scalar intensity BEFORE palette LUT lookup!
     const float q8_scale = 255.0f * 256.0f;
     for (int i = 0; i < HTPA_PIXELS; i++) {
         int32_t v = (int32_t)(out->saliency_32[i] * q8_scale + 0.5f);
@@ -1207,28 +1081,8 @@ void thermal_dsp_process(const htpa_frame_t *in, thermal_dsp_out_t *out)
 {
     const view_preset_t *p = &s_presets[s_view];
 
-    // 1. Handle manual 8-frame median-referenced flat-field NUC capture
-    out->nuc_just_done = false;
-    if (s_nuc_capturing) {
-        for (int i = 0; i < HTPA_PIXELS; i++) {
-            float v = in->temp_c[i];
-            if (is_valid_temp_c(v)) {
-                s_nuc_accum[i] += v;
-            }
-        }
-        s_nuc_count++;
-        if (s_nuc_count >= NUC_FRAME_COUNT) {
-            const float inv_n = 1.0f / (float)NUC_FRAME_COUNT;
-            for (int i = 0; i < HTPA_PIXELS; i++) {
-                s_nuc_accum[i] *= inv_n;
-            }
-            apply_nuc_from_mean_grid(s_nuc_accum);
-            out->nuc_just_done = true;
-        }
-    }
-
-    // 2. Sanitize dead/corrupt pixels, subtract NUC offset, and extract raw native MIN/MAX
-    sanitize_and_apply_nuc(in->temp_c, s_corr_buf);
+    // 1. Sanitize dead/corrupt pixels and extract raw native MIN/MAX
+    sanitize_frame(in->temp_c, s_corr_buf);
 
     float raw_min = 1e9f, raw_max = -1e9f;
     uint8_t min_x = 0, min_y = 0, max_x = 0, max_y = 0;
@@ -1246,12 +1100,10 @@ void thermal_dsp_process(const htpa_frame_t *in, thermal_dsp_out_t *out)
         }
     }
 
-    // 3. Per-pixel sigma-gated motion-adaptive temporal IIR (with cos^4 corner noise weighting)
+    // 2. Per-pixel sigma-gated motion-adaptive temporal IIR (with cos^4 corner noise weighting)
     if (!s_iir_enabled || !s_iir_primed) {
         memcpy(s_iir_c, s_corr_buf, sizeof(s_iir_c));
         s_iir_primed = true;
-        s_quiet_frac = 1.0f;
-        s_still_frames++;
     } else {
         float abs_diff_sum = 0.0f;
         int quiet_cnt = 0;
@@ -1265,11 +1117,9 @@ void thermal_dsp_process(const htpa_frame_t *in, thermal_dsp_out_t *out)
             }
         }
 
-        // Snap immediately on global camera pan / bump (> 40% jumped pixels) so zero IIR trail lingers
+        // Snap immediately on global camera whip-pan (> 40% jumped pixels) so zero IIR trail lingers
         if (jump_cnt > (int)(0.40f * (float)HTPA_PIXELS)) {
             memcpy(s_iir_c, s_corr_buf, sizeof(s_iir_c));
-            s_quiet_frac = 0.0f;
-            s_still_frames = 0;
         } else {
             for (int i = 0; i < HTPA_PIXELS; i++) {
                 float d = s_corr_buf[i] - s_iir_c[i];
@@ -1295,15 +1145,8 @@ void thermal_dsp_process(const htpa_frame_t *in, thermal_dsp_out_t *out)
                 s_iir_c[i] += alpha * d;
             }
 
-            s_quiet_frac = (float)quiet_cnt * (1.0f / (float)HTPA_PIXELS);
-            if (s_quiet_frac >= 0.92f) {
-                s_still_frames++;
-            } else {
-                s_still_frames = 0;
-            }
-
             if (quiet_cnt > 128) {
-                float frame_sigma = clampf((abs_diff_sum / (float)quiet_cnt) * 0.886f, 0.10f, 0.80f);
+                float frame_sigma = clampf((abs_diff_sum / (float)quiet_cnt) * 1.20f, 0.10f, 0.80f);
                 s_sigma_est = 0.90f * s_sigma_est + 0.10f * frame_sigma;
             }
         }

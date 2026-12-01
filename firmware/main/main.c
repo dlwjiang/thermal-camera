@@ -84,9 +84,6 @@ static TaskHandle_t s_render_task_h = NULL;
 
 // Core 1-exclusive UI state
 static bool s_frozen = false;
-static bool s_menu_open = false;
-static uint32_t s_menu_opened_ms = 0;
-static uint32_t s_stock_confirm_until_ms = 0;
 static uint32_t s_last_vp_tap_ms = 0;
 static bool s_prefs_dirty = false;
 static uint32_t s_prefs_dirty_ms = 0;
@@ -129,7 +126,7 @@ static void prefs_load(void)
     if (nvs_open(BOARD_NVS_APP_NS, NVS_READONLY, &h) == ESP_OK) {
         size_t sz = sizeof(s_prefs);
         app_prefs_t tmp;
-        if (nvs_get_blob(h, "prefs4", &tmp, &sz) == ESP_OK && sz == sizeof(app_prefs_t)) {
+        if (nvs_get_blob(h, "prefs5", &tmp, &sz) == ESP_OK && sz == sizeof(app_prefs_t)) {
             if (tmp.view < THERMAL_VIEW_COUNT) s_prefs.view = tmp.view;
             s_prefs.use_f    = tmp.use_f ? 1 : 0;
             s_prefs.rot_90   = tmp.rot_90 & 3;
@@ -145,7 +142,7 @@ static bool prefs_save(void)
     bool ok = false;
     nvs_handle_t h;
     if (nvs_open(BOARD_NVS_APP_NS, NVS_READWRITE, &h) == ESP_OK) {
-        if (nvs_set_blob(h, "prefs4", &s_prefs, sizeof(s_prefs)) == ESP_OK &&
+        if (nvs_set_blob(h, "prefs5", &s_prefs, sizeof(s_prefs)) == ESP_OK &&
             nvs_commit(h) == ESP_OK) {
             ok = true;
         }
@@ -168,34 +165,8 @@ static void handle_view_switch(int delta)
     s_prefs.view = (uint8_t)next;
     mark_prefs_dirty();
 
-    const char *names[THERMAL_VIEW_COUNT] = { "INSPECT", "DRAFT", "NIGHT" };
+    const char *names[THERMAL_VIEW_COUNT] = { "INSPECT", "SPOTTER", "DRAFT", "NIGHT" };
     show_toast(names[next], -1, 900);
-}
-
-static void do_boot_stock_firmware(void)
-{
-    if (s_prefs_dirty) {
-        prefs_save();
-    }
-    const esp_partition_t *ota0 = esp_partition_find_first(
-        ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
-    if (!ota0) {
-        ESP_LOGE(TAG, "Stock app0 partition not found");
-        show_toast("NO STOCK SLOT", -1, 1500);
-        return;
-    }
-    s_shutdown_flag = true;
-    ESP_LOGI(TAG, "Switching boot partition back to stock app0 (0x%lx)", (unsigned long)ota0->address);
-    esp_err_t err = esp_ota_set_boot_partition(ota0);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_ota_set_boot_partition failed: %s", esp_err_to_name(err));
-        s_shutdown_flag = false;
-        show_toast("OTA SWITCH ERR", -1, 1500);
-        return;
-    }
-    hud_render_message_screen("STOCK FW", "REBOOTING...", thermal_dsp_get_view() == THERMAL_VIEW_NIGHT);
-    vTaskDelay(pdMS_TO_TICKS(300));
-    esp_restart();
 }
 
 static void do_power_off(void)
@@ -224,12 +195,8 @@ static void process_ui_cmd(const ui_cmd_t *cmd, bool first_frame_shown, bool *ne
 
     switch (cmd->type) {
         case UI_CMD_BTN_SHORT:
-            if (s_menu_open) {
-                s_menu_open = false;
-            } else {
-                s_frozen = !s_frozen;
-                show_toast(s_frozen ? "FROZEN" : "LIVE", -1, 900);
-            }
+            s_frozen = !s_frozen;
+            show_toast(s_frozen ? "FROZEN" : "LIVE", -1, 900);
             break;
 
         case UI_CMD_POWER_OFF:
@@ -237,102 +204,76 @@ static void process_ui_cmd(const ui_cmd_t *cmd, bool first_frame_shown, bool *ne
             break;
 
         case UI_CMD_SWIPE_LEFT:
-            if (!s_menu_open) {
-                handle_view_switch(+1);
-                *need_reprocess = true;
-            }
+            s_last_vp_tap_ms = 0;
+            handle_view_switch(+1);
+            *need_reprocess = true;
             break;
 
         case UI_CMD_SWIPE_RIGHT:
-            if (!s_menu_open) {
-                handle_view_switch(-1);
-                *need_reprocess = true;
-            }
+            s_last_vp_tap_ms = 0;
+            handle_view_switch(-1);
+            *need_reprocess = true;
             break;
 
-        case UI_CMD_DRAG_VERT:
-            if (!s_menu_open) {
-                int cur = st7789_get_backlight();
-                // Up (delta_y < 0) = brighter, Down (delta_y > 0) = dimmer (full 1..100% in all modes)
-                int step = -cmd->delta_y / 3;
-                if (step == 0) step = (cmd->delta_y < 0) ? 1 : -1;
-                int next = cur + step;
-                if (next < 1) next = 1;
-                if (next > 100) next = 100;
-                st7789_set_backlight(next);
-                s_prefs.bl_pct = (uint8_t)next;
-                mark_prefs_dirty();
+        case UI_CMD_DRAG_VERT: {
+            int cur = st7789_get_backlight();
+            // Up (delta_y < 0) = brighter, Down (delta_y > 0) = dimmer (full 1..100% in all modes)
+            int step = -cmd->delta_y / 3;
+            if (step == 0) step = (cmd->delta_y < 0) ? 1 : -1;
+            int next = cur + step;
+            if (next < 1) next = 1;
+            if (next > 100) next = 100;
+            st7789_set_backlight(next);
+            s_prefs.bl_pct = (uint8_t)next;
+            mark_prefs_dirty();
 
-                char bmsg[16];
-                snprintf(bmsg, sizeof(bmsg), "BL %d%%", next);
-                show_toast(bmsg, next, 1000);
-            }
+            char bmsg[16];
+            snprintf(bmsg, sizeof(bmsg), "BL %d%%", next);
+            show_toast(bmsg, next, 1000);
             break;
+        }
 
         case UI_CMD_LONG_PRESS:
-            s_menu_open = !s_menu_open;
-            s_stock_confirm_until_ms = 0;
-            if (s_menu_open) {
-                s_menu_opened_ms = now_ms();
-            }
-            ESP_LOGI(TAG, "[UI] LONG_PRESS -> menu=%d", (int)s_menu_open);
+            s_last_vp_tap_ms = 0;
+            s_prefs.use_f = !s_prefs.use_f;
+            mark_prefs_dirty();
+            show_toast(s_prefs.use_f ? "DEG F" : "DEG C", -1, 900);
+            ESP_LOGI(TAG, "[UI] LONG_PRESS -> unit=%s", s_prefs.use_f ? "F" : "C");
             break;
 
         case UI_CMD_TAP:
-            if (s_menu_open) {
-                uint32_t t_tap = now_ms();
-                // Ignore spurious bounce taps within 450 ms of opening the Settings menu
-                if ((t_tap - s_menu_opened_ms) < 450) {
-                    ESP_LOGI(TAG, "[UI] Menu tap ignored during open guard (%lu ms)",
-                             (unsigned long)(t_tap - s_menu_opened_ms));
-                    break;
-                }
-                hud_menu_hit_t hit = hud_menu_hit_test(cmd->x, cmd->y);
-                ESP_LOGI(TAG, "[UI] Menu TAP (%d,%d) -> hit=%d", cmd->x, cmd->y, (int)hit);
-                switch (hit) {
-                    case HUD_MENU_HIT_UNIT:
-                        s_stock_confirm_until_ms = 0;
-                        s_prefs.use_f = !s_prefs.use_f;
-                        mark_prefs_dirty();
-                        show_toast(s_prefs.use_f ? "DEG F" : "DEG C", -1, 900);
-                        break;
-                    case HUD_MENU_HIT_NUC: {
-                        s_stock_confirm_until_ms = 0;
-                        s_menu_open = false;
-                        s_frozen = false;
-                        bool capturing = thermal_dsp_nuc_trigger_or_clear();
-                        show_toast(capturing ? "HOLD STILL NUC" : "NUC CLEARED", -1, 1400);
-                        break;
-                    }
-                    case HUD_MENU_HIT_STOCK:
-                        if (deadline_active(t_tap, s_stock_confirm_until_ms)) {
-                            s_menu_open = false;
-                            do_boot_stock_firmware();
-                        } else {
-                            // Keep menu open and prompt for a second tap within 3.5 s
-                            s_stock_confirm_until_ms = make_deadline(t_tap, 3500);
-                        }
-                        break;
-                    default:
-                        s_stock_confirm_until_ms = 0;
-                        s_menu_open = false;
-                        break;
-                }
-            } else if (cmd->x >= BOARD_VIEWPORT_SIZE) {
-                // Tap right sidebar / scale bar -> toggle [min, max] range lock
+            if (cmd->x >= BOARD_VIEWPORT_SIZE) {
+                // Tap right sidebar / scale bar -> toggle [min, max] range lock (or clear Tap-to-Expose)
                 s_last_vp_tap_ms = 0;
+                bool was_exp = thermal_dsp_is_expose_locked();
                 thermal_dsp_toggle_range_lock();
-                thermal_dsp_sync_frozen_meta(&s_dsp_out);
+                if (was_exp) {
+                    *need_reprocess = true;
+                } else {
+                    thermal_dsp_sync_frozen_meta(&s_dsp_out);
+                }
                 show_toast(thermal_dsp_is_range_locked() ? "RANGE LOCKED" : "AUTO RANGE", -1, 900);
             } else if (cmd->x >= 0 && cmd->x < BOARD_VIEWPORT_SIZE &&
                        cmd->y >= 0 && cmd->y < BOARD_VIEWPORT_SIZE) {
-                // Double-tap thermal viewport -> capture fresh Flat-Field NUC
+                // Double-tap anywhere on viewport -> universal Tap-to-Expose ROI contrast lock
                 uint32_t t_tap = now_ms();
                 if (s_last_vp_tap_ms != 0 && (t_tap - s_last_vp_tap_ms) <= 450) {
                     s_last_vp_tap_ms = 0;
-                    s_frozen = false;
-                    thermal_dsp_nuc_start();
-                    show_toast("HOLD STILL NUC", 0, 1200);
+                    uint8_t nx = (uint8_t)((cmd->x * HTPA_WIDTH) / BOARD_VIEWPORT_SIZE);
+                    uint8_t ny = (uint8_t)((cmd->y * HTPA_HEIGHT) / BOARD_VIEWPORT_SIZE);
+                    bool exp_on = thermal_dsp_toggle_expose(nx, ny);
+                    thermal_dsp_remap(&s_dsp_out);
+                    if (exp_on) {
+                        float lo = s_prefs.use_f ? (s_dsp_out.disp_min_c * 1.8f + 32.0f) : s_dsp_out.disp_min_c;
+                        float hi = s_prefs.use_f ? (s_dsp_out.disp_max_c * 1.8f + 32.0f) : s_dsp_out.disp_max_c;
+                        char emsg[24];
+                        snprintf(emsg, sizeof(emsg), "EXP %.0f-%.0f%c", lo, hi, s_prefs.use_f ? 'F' : 'C');
+                        show_toast(emsg, -1, 1100);
+                    } else {
+                        show_toast("AUTO RANGE", -1, 900);
+                    }
+                    ESP_LOGI(TAG, "[UI] DOUBLE_TAP (%u,%u) -> exp=%d [%.1f..%.1f C]",
+                             nx, ny, (int)exp_on, s_dsp_out.disp_min_c, s_dsp_out.disp_max_c);
                 } else {
                     s_last_vp_tap_ms = t_tap;
                 }
@@ -477,7 +418,6 @@ static void render_task(void *arg)
     bool first_frame_shown = false;
     bool stale_shown = false;
     bool last_toast_vis = false;
-    bool last_confirm_vis = false;
     int  last_drawn_batt = -1;
     uint32_t last_beacon_phase = 0;
 
@@ -530,19 +470,8 @@ static void render_task(void *arg)
                 fps_ema = 0.80f * fps_ema + 0.20f * inst_fps;
             }
             thermal_dsp_process(&s_render_frame, &s_dsp_out);
-
-            if (s_dsp_out.nuc_capturing) {
-                char nbuf[16];
-                snprintf(nbuf, sizeof(nbuf), "NUC %u/8", s_dsp_out.nuc_progress);
-                show_toast(nbuf, (int)s_dsp_out.nuc_progress * 100 / 8, 500);
-            } else if (s_dsp_out.nuc_just_done) {
-                char nbuf[24];
-                float rms = s_prefs.use_f ? (s_dsp_out.nuc_rms_c * 1.8f) : s_dsp_out.nuc_rms_c;
-                snprintf(nbuf, sizeof(nbuf), "NUC OK %.2f%c", rms, s_prefs.use_f ? 'F' : 'C');
-                show_toast(nbuf, -1, 1400);
-            }
         } else if (need_reprocess && first_frame_shown) {
-            // Re-run AGC/palette/upscaler on existing filtered grid without advancing IIR/NUC
+            // Re-run AGC/palette/upscaler on existing filtered grid without advancing IIR
             thermal_dsp_remap(&s_dsp_out);
         } else if (!first_frame_shown) {
             // Wait briefly for either a UI command (e.g. power off) or the first sensor frame
@@ -570,8 +499,8 @@ static void render_task(void *arg)
             unsigned r_stk = s_render_task_h ? (unsigned)uxTaskGetStackHighWaterMark(s_render_task_h) : 0;
             unsigned i_stk = s_io_task_h     ? (unsigned)uxTaskGetStackHighWaterMark(s_io_task_h)     : 0;
             unsigned s_stk = s_sensor_task_h ? (unsigned)uxTaskGetStackHighWaterMark(s_sensor_task_h) : 0;
-            ESP_LOGI(TAG, "[MINI] v=%d frz=%d menu=%d fps=%.1f min=%.1f max=%.1f ta=%.1f vbat=%.2fV(%d%%) stk=%u/%u/%u",
-                     (int)s_dsp_out.view, (int)s_frozen, (int)s_menu_open, fps_ema,
+            ESP_LOGI(TAG, "[MINI] v=%d frz=%d exp=%d fps=%.1f min=%.1f max=%.1f ta=%.1f vbat=%.2fV(%d%%) stk=%u/%u/%u",
+                     (int)s_dsp_out.view, (int)s_frozen, (int)s_dsp_out.expose_locked, fps_ema,
                      s_dsp_out.raw_min_c, s_dsp_out.raw_max_c,
                      s_render_frame.ta_c, s_batt_volts, s_batt_pct, r_stk, i_stk, s_stk);
         }
@@ -579,7 +508,6 @@ static void render_task(void *arg)
         // 3. Strictly event-driven display refresh: only push SPI frames when pixels actually change!
         //    Eliminates frozen-mode Core 1 busy-spin (WDT reboot) and cuts live SPI/CPU power ~5x.
         bool toast_now   = deadline_active(t_now, s_toast_until_ms);
-        bool confirm_now = deadline_active(t_now, s_stock_confirm_until_ms);
         int  batt_now    = s_batt_pct;
         uint32_t beacon_phase = (s_dsp_out.view == THERMAL_VIEW_NIGHT && s_dsp_out.beacon_active)
                               ? (t_now / 250U) : 0U;
@@ -587,7 +515,6 @@ static void render_task(void *arg)
         bool need_redraw = accepted_new_frame || need_reprocess || got_ui || stale_changed ||
                            !first_frame_shown ||
                            (toast_now != last_toast_vis) ||
-                           (confirm_now != last_confirm_vis) ||
                            (batt_now != last_drawn_batt) ||
                            (beacon_phase != last_beacon_phase);
 
@@ -600,8 +527,6 @@ static void render_task(void *arg)
         hud_state_t hud = {
             .frozen         = s_frozen,
             .use_fahrenheit = s_prefs.use_f != 0,
-            .menu_open      = s_menu_open,
-            .stock_confirm  = confirm_now,
             .battery_pct    = batt_now,
             .fps            = fps_ema,
             .backlight_pct  = st7789_get_backlight(),
@@ -627,7 +552,6 @@ static void render_task(void *arg)
 
         if (strips_ok && dma_ok) {
             last_toast_vis    = toast_now;
-            last_confirm_vis  = confirm_now;
             last_drawn_batt   = batt_now;
             last_beacon_phase = beacon_phase;
 
@@ -683,31 +607,17 @@ void app_main(void)
         ESP_LOGE(TAG, "HTPA32x32d init failed: %s (%s)", reason, esp_err_to_name(herr));
         hud_render_message_screen("SENSOR ERR", reason, false);
         st7789_set_backlight(70);
-        // Require 3 quick button presses (within 2 s) to roll back to stock so an accidental
-        // press never silently switches slots; long hold powers off cleanly.
-        int press_cnt = 0;
-        uint32_t first_press_ms = 0;
         uint32_t last_log_ms = 0;
         while (1) {
             uint32_t t = now_ms();
             if (t - last_log_ms >= 1000) {
                 last_log_ms = t;
-                ESP_LOGE(TAG, "[ERR] HTPA init failed: %s (%s) — 3x press=stock, hold=off",
+                ESP_LOGE(TAG, "[ERR] HTPA init failed: %s (%s) — hold button to power off",
                          reason, esp_err_to_name(herr));
             }
             board_btn_event_t b = board_button_poll(t);
-            if (b == BTN_EVENT_LONG_HOLD_START) {
+            if (b == BTN_EVENT_LONG_HOLD_START || b == BTN_EVENT_FORCE_OFF) {
                 do_power_off();
-            } else if (b == BTN_EVENT_SHORT_PRESS) {
-                if (press_cnt == 0 || (t - first_press_ms) > 2000) {
-                    press_cnt = 1;
-                    first_press_ms = t;
-                } else {
-                    press_cnt++;
-                }
-                if (press_cnt >= 3) {
-                    do_boot_stock_firmware();
-                }
             }
             vTaskDelay(pdMS_TO_TICKS(20));
         }
