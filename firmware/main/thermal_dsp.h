@@ -4,17 +4,31 @@
 #include <stdint.h>
 #include "htpa32x32.h"
 
+#define THERMAL_PHE_BINS   128
+#define THERMAL_PHE_KNOTS  (THERMAL_PHE_BINS + 1)
+
 typedef enum {
-    THERMAL_VIEW_INSPECT = 0, // Inferno palette, balanced IIR, unclipped hot top-end
-    THERMAL_VIEW_DRAFT   = 1, // Neutral + cyan cold isotherm, strong IIR, T_ref delta-T
-    THERMAL_VIEW_NIGHT   = 2, // True-black + red/amber warm pop, fast IIR, DoG cat beacon
+    THERMAL_VIEW_INSPECT = 0, // Inferno palette, Gain-Capped PHE + DDE, unclipped hot top-end
+    THERMAL_VIEW_DRAFT   = 1, // Neutral + cyan cold isotherm, strong IIR, T_ref delta-T + DDE
+    THERMAL_VIEW_NIGHT   = 2, // True-black + red/amber warm pop, PHE + DDE + Dual-Mode Salience Spotlight
     THERMAL_VIEW_COUNT   = 3,
 } thermal_view_t;
+
+typedef enum {
+    THERMAL_SALIENCE_AUTO           = 0, // Handheld hollow-ring DoG -> auto-engages K=3 MoG when propped still
+    THERMAL_SALIENCE_MOVING_LOCAL   = 1, // Multi-scale integral hollow-ring center-surround DoG
+    THERMAL_SALIENCE_STATIONARY_MOG = 2, // Per-pixel K=3 online EM Mixture-of-Gaussians scene calibration
+} thermal_salience_mode_t;
 
 typedef struct {
     // Filtered 32x32 calibrated temperature grid (deg C)
     float filtered_c[HTPA_PIXELS];
-    // Raw (unfiltered, NUC-corrected) native extrema
+    // Enhanced normalized 32x32 intensity [0.0, 1.0] before Q12 Catmull-Rom upscaling
+    float saliency_32[HTPA_PIXELS];
+    // Scene-calibrated or local center-surround foreground anomaly score [0.0, 1.0]
+    float anomaly_32[HTPA_PIXELS];
+
+    // Raw (unfiltered, sanitized, NUC-corrected) native extrema
     float raw_min_c;
     float raw_max_c;
     uint8_t raw_min_x, raw_min_y;
@@ -22,10 +36,20 @@ typedef struct {
     float median_c;
     float center_c; // Stable 2x2 center crosshair average (exact screen center 120,120)
 
-    // Active display mapping window [disp_min_c, disp_max_c]
+    // Active display mapping window [disp_min_c, disp_max_c] (smoothed loSmoothC / hiSmoothC)
     float disp_min_c;
     float disp_max_c;
     bool  range_locked;
+
+    // Optional 129-point monotonic PHE tone curve [0.0, 1.0] across [disp_min_c, disp_max_c]
+    // (Non-NULL in Inspect/Night so the HUD scale bar renders the exact non-linear tone map; NULL in linear Draft)
+    const float *tone_cdf;
+
+    // Salience & scene calibration diagnostics
+    float scene_salience;
+    bool  mog_active;
+    bool  mog_calibrated;
+    bool  scene_reset_triggered;
 
     // Draft mode reference temperature
     bool  has_tref;
@@ -37,7 +61,7 @@ typedef struct {
     uint8_t spot_x, spot_y;
     float spot_c;
 
-    // Pre-AGC DoG warm-speck beacon (Night mode)
+    // Pre-AGC warm-target beacon (Night mode, hysteresis-stabilized)
     bool  beacon_active;
     uint8_t beacon_x, beacon_y;
     float beacon_c;
@@ -55,12 +79,24 @@ typedef struct {
     float nuc_rms_c;      // RMS pixel offset flattened on last NUC capture
 } thermal_dsp_out_t;
 
-// Initialize DSP buffers, cos^4 corner noise weights, and 256-entry RGB565BE palettes.
+// Initialize DSP buffers, cos^4 corner noise weights, Q12 Catmull-Rom tables, and 256-entry RGB565BE palettes.
 void thermal_dsp_init(void);
 
-// Switch active view preset (resets AGC hysteresis cleanly).
+// Switch active view preset (resets AGC/PHE hysteresis cleanly).
 void thermal_dsp_set_view(thermal_view_t view);
 thermal_view_t thermal_dsp_get_view(void);
+
+// Configure salience/anomaly engine mode (default: THERMAL_SALIENCE_AUTO) and temporal IIR toggle.
+void thermal_dsp_set_salience_mode(thermal_salience_mode_t mode);
+thermal_salience_mode_t thermal_dsp_get_salience_mode(void);
+void thermal_dsp_set_temporal_iir_enabled(bool enabled);
+bool thermal_dsp_is_temporal_iir_enabled(void);
+
+// Reset temporal MoG scene background, PHE curve, and salience state (preserves Flat-Field NUC offset map).
+void thermal_dsp_reset_scene_calibration(void);
+
+// Compute and apply a median-referenced static Flat-Field NUC offset map from M >= 1 uniform frames.
+void thermal_dsp_calibrate_flat_field(const float *frames_c, int num_frames);
 
 // Lock or unlock the display temperature span [disp_min_c, disp_max_c].
 void thermal_dsp_toggle_range_lock(void);

@@ -421,13 +421,15 @@ void hud_render_strip(const thermal_dsp_out_t *dsp,
         int fw = text_width(fbuf, 1);
         draw_text(&ctx, sb_safe_x0 + (sb_safe_w - fw) / 2, 57, fbuf, c_muted, 1);
 
-        // Active status badge (FRZ / LCK / NUC)
+        // Active status badge (FRZ / LCK / SEN / NUC)
         const char *badge = NULL;
         uint16_t badge_col = c_accent;
         if (hud->frozen) {
             badge = "FRZ";
         } else if (dsp->range_locked) {
             badge = "LCK";
+        } else if (dsp->mog_calibrated) {
+            badge = "SEN";
         } else if (dsp->nuc_active) {
             badge = "NUC";
             badge_col = c_muted;
@@ -462,7 +464,22 @@ void hud_render_strip(const thermal_dsp_out_t *dsp,
         int y_lo = (gy0 > ctx.y0) ? gy0 : ctx.y0;
         int y_hi = (gy0 + gh < ctx.y1) ? (gy0 + gh) : ctx.y1;
         for (int y = y_lo; y < y_hi; y++) {
-            int lut_idx = 255 - ((y - gy0) * 255) / (gh - 1);
+            int lut_idx;
+            if (dsp->tone_cdf != NULL) {
+                float t_frac = 1.0f - (float)(y - gy0) / (float)(gh - 1);
+                float u = t_frac * (float)THERMAL_PHE_BINS;
+                if (u < 0.0f) u = 0.0f;
+                if (u > (float)THERMAL_PHE_BINS) u = (float)THERMAL_PHE_BINS;
+                int idx = (int)u;
+                if (idx >= THERMAL_PHE_BINS) idx = THERMAL_PHE_BINS - 1;
+                float frac = u - (float)idx;
+                float cdf_val = dsp->tone_cdf[idx] * (1.0f - frac) + dsp->tone_cdf[idx + 1] * frac;
+                lut_idx = (int)(cdf_val * 255.0f + 0.5f);
+                if (lut_idx < 0) lut_idx = 0;
+                if (lut_idx > 255) lut_idx = 255;
+            } else {
+                lut_idx = 255 - ((y - gy0) * 255) / (gh - 1);
+            }
             uint16_t col = dsp->palette_lut[lut_idx];
             uint16_t *row = ctx.buf + (y - ctx.y0) * BOARD_LCD_WIDTH;
             for (int i = 0; i < gw; i++) {

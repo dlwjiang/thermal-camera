@@ -9,8 +9,9 @@ firmware/managed_components/
 # unique factory blackbody NVS calibration (namespace "KT": calia, calib).
 backups/*.bin
 
-# Temporary OTA sector images & Python cache
+# Temporary OTA sector images, host test build outputs & Python cache
 otadata_ota1_sector.bin
+tests/build/
 __pycache__/
 *.py[cod]
 .venv/
