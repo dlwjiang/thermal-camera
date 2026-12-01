@@ -8,19 +8,19 @@
 #define THERMAL_PHE_KNOTS  (THERMAL_PHE_BINS + 1)
 
 typedef enum {
-    THERMAL_VIEW_INSPECT = 0, // Inferno palette, Gain-Capped PHE + DDE, unclipped hot top-end
-    THERMAL_VIEW_SPOT    = 1, // Crisp grayscale terrain + vivid orange-gold pop ONLY on warm salient targets
-    THERMAL_VIEW_DRAFT   = 2, // Neutral + cyan cold isotherm, strong IIR, T_ref delta-T + DDE
-    THERMAL_VIEW_NIGHT   = 3, // True-black zero-blue + 3-scale handheld spotlight + pulsing target beacon
+    THERMAL_VIEW_INSPECT = 0, // Inferno palette, unified slope-limited PHE, unclipped hot top-end
+    THERMAL_VIEW_SPOT    = 1, // Iso-luminant grayscale brightness + morphological warm-target orange chroma
+    THERMAL_VIEW_DRAFT   = 2, // Bidirectional unclipped cold-draft isotherm anchored at T_ref / median
+    THERMAL_VIEW_NIGHT   = 3, // True zero-blue night palette + monotonic spotlight + pulsing target beacon
     THERMAL_VIEW_COUNT   = 4,
 } thermal_view_t;
 
 typedef struct {
     // Filtered 32x32 calibrated temperature grid (deg C)
     float filtered_c[HTPA_PIXELS];
-    // Enhanced normalized 32x32 intensity [0.0, 1.0] before Q12 Catmull-Rom upscaling
+    // Normalized 32x32 thermal brightness [0.0, 1.0] before Q12 Catmull-Rom upscaling
     float saliency_32[HTPA_PIXELS];
-    // Handheld 3-scale hollow-ring local warm anomaly score [0.0, 1.0]
+    // Morphological diamond-opening warm-target confidence [0.0, 1.0] (drives SPOT chroma & NGHT lift)
     float anomaly_32[HTPA_PIXELS];
 
     // Raw (unfiltered, sanitized) native extrema
